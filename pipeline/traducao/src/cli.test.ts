@@ -249,6 +249,148 @@ describe('CLI do P8', () => {
     expect(texto()).toMatch(/rejeitados: 1/);
     expect(new Memoria(join(raiz, 'data', 'traducao', 'memoria.jsonl')).tamanho).toBe(0);
   });
+  describe('rascunhar com várias chaves', () => {
+    /** API de mentira: devolve o inglês do lote como "tradução" e anota chave e modelo de cada pedido. */
+    function apiDeMentira(primeiro?: () => Response) {
+      const pedidos: Array<{ chave: string; modelo: string }> = [];
+      let primeira = true;
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+        pedidos.push({
+          chave: (init.headers as Record<string, string>)['x-goog-api-key'] as string,
+          modelo: /models\/([^:]+):/.exec(url)?.[1] as string,
+        });
+        if (primeira && primeiro !== undefined) {
+          primeira = false;
+          return primeiro();
+        }
+        const corpo = JSON.parse(init.body as string) as {
+          contents: Array<{ parts: Array<{ text: string }> }>;
+        };
+        const itens = JSON.parse(
+          (corpo.contents[0]?.parts[0]?.text as string).split('Itens (JSON):\n')[1] as string,
+        ) as Array<{ i: number; en: string }>;
+        const texto = JSON.stringify(itens.map((x) => ({ i: x.i, pt: x.en })));
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: texto }] } }] }),
+        );
+      });
+      return pedidos;
+    }
+    afterEach(() => vi.unstubAllGlobals());
+    const guardarChaves = (...linhas: string[]) =>
+      writeFileSync(join(raiz, 'data', 'traducao', 'chaves.txt'), linhas.join('\n') + '\n');
+
+    it('lê as chaves de data/traducao/chaves.txt, troca de chave no limite e de modelo a cada lote', async () => {
+      delete process.env['GEMINI_API_KEY'];
+      guardarChaves('# contas do Gmail', 'AIza-segredo-1', '', '"AIza-segredo-2"');
+      const pedidos = apiDeMentira(
+        () =>
+          new Response('{"error":{"details":[{"quotaId":"RequestsPerDayPerProject"}]}}', {
+            status: 429,
+          }),
+      );
+      expect(
+        await rodar(
+          'rascunhar',
+          '--provedor',
+          'gemini',
+          '--modelo',
+          'm1,m2',
+          '--padroes',
+          '--lote',
+          '2',
+          '--ate-acabar',
+        ),
+      ).toBe(0);
+      expect(pedidos[0]).toEqual({ chave: 'AIza-segredo-1', modelo: 'm1' }); // bateu o limite do dia
+      expect(pedidos[1]).toEqual({ chave: 'AIza-segredo-2', modelo: 'm1' }); // a outra conta assumiu
+      expect(pedidos.map((p) => p.modelo)).toContain('m2'); // e o segundo modelo entrou no rodízio
+      expect(texto()).toMatch(
+        /2 chave\(s\) × 2 modelo\(s\) = 4 credencial\(is\); por padrão; até acabar/,
+      );
+      expect(texto()).toMatch(/chave 1 · m1: limite do dia; trocando/);
+      expect(texto()).toMatch(/total: gravados 5, rejeitados 0/);
+      expect(texto()).not.toContain('segredo'); // a chave nunca aparece na tela
+      const mem = new Memoria(join(raiz, 'data', 'traducao', 'memoria.jsonl'));
+      expect(mem.tamanho).toBe(5);
+      expect(
+        [...mem.todos()].every(
+          (e) => e.status === 'nao-revisado' && /^gemini:m[12]$/.test(e.modelo ?? ''),
+        ),
+      ).toBe(true);
+      expect(await rodar('validar')).toBe(0);
+    });
+    it('--ate-nivel Major traduz só os graves', async () => {
+      delete process.env['GEMINI_API_KEY'];
+      guardarChaves('AIza-segredo-1');
+      apiDeMentira();
+      expect(
+        await rodar(
+          'rascunhar',
+          '--provedor',
+          'gemini',
+          '--modelo',
+          'm1',
+          '--padroes',
+          '--ate-nivel',
+          'Major',
+        ),
+      ).toBe(0);
+      const mem = new Memoria(join(raiz, 'data', 'traducao', 'memoria.jsonl'));
+      expect(mem.tamanho).toBe(2); // a interação e o manejo do texto 9, os dois Major do exemplo
+      await expect(
+        rodar('rascunhar', '--provedor', 'gemini', '--modelo', 'm1', '--ate-nivel', 'Grave'),
+      ).rejects.toThrow(/--ate-nivel/);
+    });
+    it('por texto (sem --padroes) também usa o rodízio; a variável de ambiente aceita várias chaves', async () => {
+      process.env['GEMINI_API_KEY'] = 'AIza-segredo-1, AIza-segredo-2';
+      try {
+        const pedidos = apiDeMentira();
+        expect(
+          await rodar('rascunhar', '--provedor', 'gemini', '--modelo', 'm1', '--lote', '2'),
+        ).toBe(0);
+        expect(new Set(pedidos.map((p) => p.chave))).toEqual(
+          new Set(['AIza-segredo-1', 'AIza-segredo-2']),
+        );
+        expect(new Memoria(join(raiz, 'data', 'traducao', 'memoria.jsonl')).tamanho).toBe(5);
+      } finally {
+        delete process.env['GEMINI_API_KEY'];
+      }
+    });
+    it('erros de uso: sem chave, sem modelo, --ate-acabar com --limite, arquivo de chaves que não existe', async () => {
+      delete process.env['GEMINI_API_KEY'];
+      await expect(rodar('rascunhar', '--provedor', 'gemini', '--modelo', 'm1')).rejects.toThrow(
+        /data\/traducao\/chaves\.txt/,
+      );
+      guardarChaves('AIza-segredo-1');
+      await expect(rodar('rascunhar', '--provedor', 'gemini')).rejects.toThrow(/informe --modelo/);
+      await expect(
+        rodar(
+          'rascunhar',
+          '--provedor',
+          'gemini',
+          '--modelo',
+          'm1',
+          '--ate-acabar',
+          '--limite',
+          '5',
+        ),
+      ).rejects.toThrow(/--ate-acabar não combina com --limite/);
+      await expect(
+        rodar('rascunhar', '--provedor', 'gemini', '--modelo', 'm1', '--chaves', 'nao-existe.txt'),
+      ).rejects.toThrow(/arquivo de chaves não encontrado/);
+    });
+    it('chave recusada pela API: sai com 1 e explica', async () => {
+      delete process.env['GEMINI_API_KEY'];
+      guardarChaves('AIza-segredo-1');
+      apiDeMentira(
+        () => new Response('{"error":{"message":"API key not valid"}}', { status: 400 }),
+      );
+      expect(await rodar('rascunhar', '--provedor', 'gemini', '--modelo', 'm1')).toBe(1);
+      expect(texto()).toMatch(/chave recusada pela API; removida do rodízio/);
+      expect(texto()).toMatch(/parou: todas as chaves foram recusadas/);
+    });
+  });
   it('rascunhar exige a chave da API; comando desconhecido sai com 2', async () => {
     const chave = process.env['ANTHROPIC_API_KEY'];
     delete process.env['ANTHROPIC_API_KEY'];

@@ -1,4 +1,4 @@
-import { ErroTraducao } from './erro.js';
+import { ErroChaveInvalida, ErroLimite, ErroTraducao } from './erro.js';
 import type { Glossario } from './glossario.js';
 import { termosNoTexto } from './glossario.js';
 import type { Memoria } from './memoria.js';
@@ -253,6 +253,31 @@ export interface OpcoesApi {
   esperar?: (ms: number) => Promise<void>;
   /** Tempo máximo de cada pedido, em ms (padrão 180 s). Falha de rede e tempo esgotado são tentados de novo. */
   tempoLimiteMs?: number;
+  /**
+   * Em 429, não espera nem tenta de novo: lança `ErroLimite` na hora, para quem chama trocar de
+   * chave ou de modelo (rodízio). Sem isto, espera e tenta de novo (10, 20, 40 e 80 s).
+   */
+  falharNoLimite?: boolean;
+}
+
+const ESPERA_LIMITE_DIARIO_MS = 30 * 60_000;
+const ESPERA_LIMITE_PADRAO_MS = 60_000;
+
+/** Quanto esperar depois de um 429: `Retry-After`, ou o `retryDelay` do corpo (Gemini), ou 60 s. */
+export function esperaDoLimite(
+  retryAfter: string | null,
+  corpo: string,
+): { esperaMs: number; diario: boolean } {
+  if (/PerDay|per day|daily/i.test(corpo)) {
+    return { esperaMs: ESPERA_LIMITE_DIARIO_MS, diario: true };
+  }
+  const ra = Number(retryAfter);
+  const delay = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(corpo)?.[1];
+  const segundos = Number.isFinite(ra) && ra > 0 ? ra : delay !== undefined ? Number(delay) : null;
+  return {
+    esperaMs: segundos === null ? ESPERA_LIMITE_PADRAO_MS : Math.ceil(segundos * 1000) + 1000,
+    diario: false,
+  };
 }
 const dormir = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -371,10 +396,20 @@ export async function traduzirLoteViaApi(lote: Lote, o: OpcoesApi): Promise<stri
         throw new ErroTraducao('a API respondeu sem texto');
       return texto;
     }
+    if (resp.status === 429 && o.falharNoLimite === true) {
+      const bruto = await resp.text().catch(() => '');
+      const { esperaMs, diario } = esperaDoLimite(resp.headers.get('retry-after'), bruto);
+      throw new ErroLimite('limite de uso atingido (HTTP 429)', esperaMs, diario);
+    }
     const retentavel = resp.status === 429 || resp.status >= 500;
     if (!retentavel || tentativa === 5) {
-      const corpo = (await resp.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300);
-      throw new ErroTraducao(
+      const bruto = await resp.text().catch(() => '');
+      const corpo = bruto.replace(/\s+/g, ' ').slice(0, 300);
+      const chaveRecusada =
+        resp.status === 401 ||
+        resp.status === 403 ||
+        (resp.status === 400 && /API key not valid|API_KEY_INVALID/i.test(bruto));
+      throw new (chaveRecusada ? ErroChaveInvalida : ErroTraducao)(
         `API recusou o pedido (HTTP ${resp.status})${resp.status === 429 ? ': limite de uso atingido; o progresso está salvo, rode de novo mais tarde' : ''}${corpo === '' ? '' : `. Resposta: ${corpo}`}`,
       );
     }

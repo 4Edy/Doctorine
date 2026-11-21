@@ -112,6 +112,39 @@ Os dois usam a mesma validação:
    terminar (pode interromper e retomar) e, em 429 ou 5xx, espera e tenta de novo (10, 20, 40 e 80 s)
    antes de parar sem insistir. Rode primeiro com `--limite 40` e confira a amostra.
 
+### Sozinho, com várias chaves (ligar e esquecer)
+
+`rascunhar` troca de chave e de modelo sozinho. Cada par chave × modelo tem cota própria nos planos
+gratuitos: quando um bate o limite, o próximo assume o mesmo lote; o que bateu volta quando o
+bloqueio vence.
+
+1. **Pegar as chaves:** entre no Google AI Studio (`aistudio.google.com/apikey`) com cada conta
+   Gmail e crie uma chave de API. Cada conta tem um projeto próprio, e a cota é por projeto: duas
+   chaves da **mesma** conta dividem a mesma cota, então o ganho vem de contas diferentes.
+2. **Onde colocar:** em `data/traducao/chaves.txt`, uma chave por linha (linha com `#` é
+   comentário). O arquivo está no `.gitignore`, porque o repositório é público: **nunca** versione
+   chave. Alternativa: a variável `GEMINI_API_KEY` com várias chaves separadas por vírgula, ou
+   `--chaves <arquivo>` para outro caminho.
+3. **Rodar** (modelos separados por vírgula; confira os nomes no AI Studio, eles mudam):
+
+```powershell
+pnpm pipeline:traducao rascunhar --provedor gemini --modelo modelo-a,modelo-b --padroes --lote 40 --ate-acabar --ate-nivel Major
+```
+
+- `--padroes`: um item por padrão de frase (menos chamadas); sem ele, um item por texto.
+- `--ate-acabar`: não para no limite. Com limite por minuto, troca de chave; com o limite do dia
+  em todas, espera (confere de novo a cada 30 min) e continua. Sem ele, a execução para no limite do
+  dia e diz por quê; limite curto (por minuto) ela espera. Não combina com `--limite`.
+- `--ate-nivel Major|Moderate|Minor`: só até esta gravidade. Comece por `Major`.
+- Chave recusada pela API (401, 403, "API key not valid") sai do rodízio; se todas forem recusadas,
+  a execução termina com erro. Falha de rede repetida bloqueia a chave por alguns minutos. Um lote
+  cuja resposta não é JSON é descartado e volta na próxima execução; o que foi rejeitado volta em
+  uma segunda passada e não insiste.
+- Cada lote é gravado ao terminar: pode interromper (Ctrl+C) e retomar quando quiser; `status`
+  mostra o avanço. Nenhuma chave aparece na tela, só "chave 2 · modelo".
+- O computador precisa ficar ligado e sem suspender enquanto roda (no Windows, ajuste o plano de
+  energia).
+
 ### Sem plano pago
 
 `rascunhar` aceita `--provedor anthropic` (padrão), `gemini` e qualquer API no formato

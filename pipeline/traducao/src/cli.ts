@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { executarFila, type LoteDaFila } from './automatico.js';
 import { ErroTraducao } from './erro.js';
 import { lerEntradaCompleta } from './entrada.js';
 import { lerGlossario } from './glossario.js';
@@ -13,6 +14,7 @@ import {
   padroesPendentes,
   relatorioDePadroes,
   relatorioEmMarkdown,
+  traducoesPorId,
   type ResultadoPadroes,
 } from './padroes.js';
 import { criarProtetor } from './protecao.js';
@@ -26,10 +28,10 @@ import {
   pendentes,
   promptDoLote,
   TAMANHO_LOTE_PADRAO,
-  traduzirLoteViaApi,
   type Lote,
   type ResultadoAplicacao,
 } from './rascunho.js';
+import type { Credencial } from './rodizio.js';
 import { resumir, resumoEmMarkdown } from './resumo.js';
 import {
   extrairUnidades,
@@ -48,7 +50,7 @@ Comandos:
   padroes                 mede quantos textos são o mesmo padrão com nomes diferentes; grava data/traducao/padroes.md
   exportar                grava lotes em data/traducao/lotes/ (.json e .txt para colar no chat); com --padroes, um item por padrão
   importar <arquivo>      valida e grava traduções de um lote traduzido ([{id, pt}] ou {itens: [...]}); id de padrão vale para todos os textos dele
-  rascunhar               traduz por uma API de modelo (Anthropic, Gemini, Groq...); retomável, mais grave primeiro
+  rascunhar               traduz por uma API de modelo (Anthropic, Gemini, Groq...); retomável, mais grave primeiro; troca de chave e de modelo sozinho
   validar                 confere toda a memória contra o glossário e os marcadores (sai com 1 se houver erro)
   comparar                grava data/traducao/comparacao.md com inglês e português lado a lado (--limite n, padrão 20)
   mostrar <id>            mostra um texto com nomes restaurados e o histórico
@@ -57,12 +59,15 @@ Opções:
   --raiz <pasta>          raiz do repositório (padrão: pasta atual)
   --lote <n>              textos por lote (padrão ${TAMANHO_LOTE_PADRAO})
   --limite <n>            máximo de textos (ou de padrões, com --padroes) nesta execução (exportar: padrão 1 lote; rascunhar: padrão todos)
-  --padroes               exportar: um item por padrão de frase, mais grave e mais repetido primeiro
+  --padroes               exportar/rascunhar: um item por padrão de frase, mais grave e mais repetido primeiro
+  --chaves <arquivo>      rascunhar: arquivo com uma chave por linha (padrão: data/traducao/chaves.txt, mais a variável de ambiente)
+  --ate-acabar            rascunhar: não para no limite; espera a cota voltar, troca de chave e continua até o fim da fila
+  --ate-nivel <nome>      rascunhar: só até esta gravidade (Major, Moderate ou Minor)
   --provedor <nome>       rascunhar: anthropic (padrão), gemini, groq, cerebras, openrouter, github, mistral, openai
   --chave-env <NOME>      rascunhar: variável de ambiente com a chave (padrão por provedor)
   --pausa <ms>            rascunhar: espera entre lotes (planos gratuitos limitam pedidos por minuto)
   --url <endereço>        rascunhar: endereço base de outra API compatível com chat/completions
-  --modelo <nome>         rascunhar: modelo da API (padrão ${MODELO_PADRAO}); importar: rótulo gravado (padrão "manual")
+  --modelo <nome>         rascunhar: modelo da API (padrão ${MODELO_PADRAO}); vários separados por vírgula, cada par chave×modelo tem cota própria; importar: rótulo gravado (padrão "manual")
   --site/--manejo/--pares/--ddinter <versão>   versões das saídas processadas
 `;
 
@@ -90,6 +95,28 @@ function carregarUnidades(
     ...(v.ddinter ? { ddinter: v.ddinter } : {}),
   });
   return { unidades: extrairUnidades(e.textos), protetor: criarProtetor(e.nomes), entrada: e };
+}
+
+/** Chaves de API: de um arquivo (uma por linha, `#` comenta) ou da variável de ambiente (separadas por vírgula) mais `data/traducao/chaves.txt`. */
+function lerChaves(raiz: string, nomeChave: string, arquivo: string | undefined): string[] {
+  const dasLinhas = (txt: string): string[] =>
+    txt
+      .split(/\r?\n/)
+      .map((l) => l.trim().replace(/^["']|["']$/g, ''))
+      .filter((l) => l !== '' && !l.startsWith('#'));
+  const lista: string[] = [];
+  if (arquivo !== undefined) {
+    const caminho = resolve(raiz, arquivo);
+    if (!existsSync(caminho))
+      throw new ErroTraducao(`arquivo de chaves não encontrado: ${caminho}`);
+    lista.push(...dasLinhas(readFileSync(caminho, 'utf8')));
+  } else {
+    const env = process.env[nomeChave];
+    if (env !== undefined) lista.push(...dasLinhas(env.split(',').join('\n')));
+    const padrao = join(raiz, 'data', 'traducao', 'chaves.txt');
+    if (existsSync(padrao)) lista.push(...dasLinhas(readFileSync(padrao, 'utf8')));
+  }
+  return [...new Set(lista)];
 }
 
 function gravarLote(pasta: string, lote: Lote): string {
@@ -132,6 +159,9 @@ export async function executar(argv: readonly string[]): Promise<number> {
       pares: { type: 'string' },
       ddinter: { type: 'string' },
       padroes: { type: 'boolean' },
+      chaves: { type: 'string' },
+      'ate-acabar': { type: 'boolean' },
+      'ate-nivel': { type: 'string' },
       ajuda: { type: 'boolean', short: 'h' },
     },
   });
@@ -275,49 +305,110 @@ export async function executar(argv: readonly string[]): Promise<number> {
           : provedor === 'gemini'
             ? 'GEMINI_API_KEY'
             : 'LLM_API_KEY');
-      const chave = process.env[nomeChave];
-      if (chave === undefined || chave === '') {
-        throw new ErroTraducao(`defina ${nomeChave} (ou use exportar/importar)`);
+      const chaves = lerChaves(raiz, nomeChave, values.chaves);
+      if (chaves.length === 0) {
+        throw new ErroTraducao(
+          `defina ${nomeChave} ou coloque as chaves, uma por linha, em data/traducao/chaves.txt (ou use exportar/importar)`,
+        );
       }
       const pausa = values.pausa === undefined ? 0 : Number(values.pausa);
       if (!Number.isFinite(pausa) || pausa < 0)
         throw new ErroTraducao('--pausa precisa ser um número de ms');
-      const modelo = values.modelo ?? (provedor === 'anthropic' ? MODELO_PADRAO : undefined);
-      const fila = pendentes(unidades, ctx.memoria).slice(0, limite ?? Infinity);
-      let gravados = 0;
-      let rejeitados = 0;
-      for (let k = 0; k < fila.length; k += tamanhoLote) {
-        if (k > 0 && pausa > 0) await new Promise((r) => setTimeout(r, pausa));
-        const lote = montarLote(fila.slice(k, k + tamanhoLote), protetor, g);
-        const resposta = await traduzirLoteViaApi(lote, {
-          chave,
-          provedor,
-          ...(modelo !== undefined ? { modelo } : {}),
-          ...(values.url !== undefined ? { url: values.url } : {}),
-        });
-        let r: ResultadoAplicacao;
-        try {
-          r = aplicarTraducoes(lote, lerRespostaJson(resposta), ctx.memoria, g, {
-            modelo: `${provedor}:${modelo ?? ''}`,
-            data: hoje(),
-          });
-        } catch (e) {
-          if (!(e instanceof ErroTraducao)) throw e;
-          // resposta que não é JSON: o lote volta a ser pendente e a execução continua
-          console.log(`lote ${k / tamanhoLote + 1}: ${e.message}; lote descartado`);
-          continue;
-        }
-        ctx.memoria.gravar(); // cada lote é gravado ao terminar: pode interromper e retomar
-        gravados += r.gravados;
-        rejeitados += r.rejeitados.length;
-        console.log(
-          `lote ${k / tamanhoLote + 1}: gravados ${r.gravados}, rejeitados ${r.rejeitados.length}`,
+      const modelos = (values.modelo ?? (provedor === 'anthropic' ? MODELO_PADRAO : ''))
+        .split(',')
+        .map((m) => m.trim())
+        .filter((m) => m !== '');
+      if (modelos.length === 0) {
+        throw new ErroTraducao(
+          `informe --modelo para o provedor ${provedor} (vários, separados por vírgula, dão mais cota)`,
         );
       }
-      console.log(
-        `total: gravados ${gravados}, rejeitados ${rejeitados} (rejeitados voltam na próxima execução)`,
+      const ateAcabar = values['ate-acabar'] === true;
+      if (ateAcabar && limite !== undefined) {
+        throw new ErroTraducao('--ate-acabar não combina com --limite: ele vai até o fim da fila');
+      }
+      const nivelMax =
+        values['ate-nivel'] === undefined
+          ? NOMES_PRIORIDADE.length - 1
+          : NOMES_PRIORIDADE.findIndex(
+              (n) => n.toLowerCase() === values['ate-nivel']?.toLowerCase(),
+            );
+      if (nivelMax < 0) {
+        throw new ErroTraducao(`--ate-nivel deve ser um de: ${NOMES_PRIORIDADE.join(', ')}`);
+      }
+      const credenciais: Credencial[] = modelos.flatMap((modelo) =>
+        chaves.map((chave, n) => ({ chave, modelo, rotulo: `chave ${n + 1} · ${modelo}` })),
       );
-      return 0;
+      const meta = (modelo: string | undefined) => ({
+        modelo: `${provedor}:${modelo ?? ''}`,
+        data: hoje(),
+      });
+      const partes = <T>(xs: readonly T[]): T[][] => {
+        const r: T[][] = [];
+        for (let k = 0; k < xs.length; k += tamanhoLote) r.push(xs.slice(k, k + tamanhoLote));
+        return r;
+      };
+      const porPadrao = values.padroes === true;
+      const obterFila = (): LoteDaFila[] => {
+        if (porPadrao) {
+          const fila = padroesPendentes(agruparPorPadrao(unidades, protetor), ctx.memoria)
+            .filter((p) => p.prioridade <= nivelMax)
+            .slice(0, limite ?? Infinity);
+          return partes(fila).map((parte) => {
+            const lote = montarLoteDePadroes(parte, g, 'api');
+            return {
+              lote,
+              aplicar: (resposta, modelo) => {
+                const r = aplicarPorPadrao(
+                  parte,
+                  traducoesPorId(lote, lerRespostaJson(resposta)),
+                  ctx.memoria,
+                  g,
+                  meta(modelo),
+                );
+                return { gravados: r.gravados, rejeitados: r.rejeitados.length };
+              },
+            };
+          });
+        }
+        const fila = pendentes(unidades, ctx.memoria)
+          .filter((u) => u.prioridade <= nivelMax)
+          .slice(0, limite ?? Infinity);
+        return partes(fila).map((parte) => {
+          const lote = montarLote(parte, protetor, g);
+          return {
+            lote,
+            aplicar: (resposta, modelo) => {
+              const r = aplicarTraducoes(
+                lote,
+                lerRespostaJson(resposta),
+                ctx.memoria,
+                g,
+                meta(modelo),
+              );
+              return { gravados: r.gravados, rejeitados: r.rejeitados.length };
+            },
+          };
+        });
+      };
+      console.log(
+        `${chaves.length} chave(s) × ${modelos.length} modelo(s) = ${credenciais.length} credencial(is); ${porPadrao ? 'por padrão' : 'por texto'}; ${ateAcabar ? 'até acabar' : 'uma passada'}`,
+      );
+      const resumo = await executarFila({
+        provedor,
+        credenciais,
+        url: values.url,
+        pausaMs: pausa,
+        ateAcabar,
+        obterFila,
+        gravar: () => void ctx.memoria.gravar(),
+        log: (linha) => console.log(linha),
+      });
+      console.log(
+        `total: gravados ${resumo.gravados}, rejeitados ${resumo.rejeitados}, lotes descartados ${resumo.descartados} (rejeitados e descartados voltam na próxima execução)`,
+      );
+      if (resumo.interrompido !== undefined) console.log(`parou: ${resumo.interrompido}`);
+      return resumo.motivo === 'chaves' ? 1 : 0;
     }
     case 'validar': {
       const porId = new Map(unidades.map((u) => [u.id, u]));

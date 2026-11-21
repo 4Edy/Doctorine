@@ -3,6 +3,7 @@ import type { Memoria } from './memoria.js';
 import type { Protetor } from './protecao.js';
 import {
   glossarioDosItens,
+  REGRAS,
   REGRAS_ARQUIVO,
   type Lote,
   type ResultadoAplicacao,
@@ -60,15 +61,37 @@ export function padroesPendentes(grupos: readonly GrupoPadrao[], memoria: Memori
   return grupos.filter((g) => g.unidades.some((u) => memoria.estado(u.id) === undefined));
 }
 
-/** Lote em que cada item é um padrão (`n` = quantos textos ele cobre). A resposta liga pelo `id`. */
-export function montarLoteDePadroes(grupos: readonly GrupoPadrao[], g: Glossario): Lote {
+/**
+ * Lote em que cada item é um padrão (`n` = quantos textos ele cobre). `formato` 'arquivo' (padrão):
+ * a resposta traz o `id`; 'api': traz a posição `i`, como nos lotes de texto.
+ */
+export function montarLoteDePadroes(
+  grupos: readonly GrupoPadrao[],
+  g: Glossario,
+  formato: 'api' | 'arquivo' = 'arquivo',
+): Lote {
   const itens = grupos.map((p, k) => ({
     i: k + 1,
     id: p.id,
     en: p.texto,
     n: p.unidades.length,
   }));
-  return { regras: REGRAS_ARQUIVO, glossario: glossarioDosItens(itens, g), itens };
+  return {
+    regras: formato === 'arquivo' ? REGRAS_ARQUIVO : REGRAS,
+    glossario: glossarioDosItens(itens, g),
+    itens,
+  };
+}
+
+/** Liga a resposta ao padrão pelo `id` ou, se vier só a posição `i`, pelo item do lote. */
+export function traducoesPorId(
+  lote: Lote,
+  traducoes: ReadonlyArray<{ i?: number; id?: string; pt: string }>,
+): Array<{ id: string; pt: string }> {
+  return traducoes.flatMap((t) => {
+    const id = t.id ?? (t.i === undefined ? undefined : lote.itens[t.i - 1]?.id);
+    return id === undefined ? [] : [{ id, pt: t.pt }];
+  });
 }
 
 export interface ResultadoPadroes extends ResultadoAplicacao {

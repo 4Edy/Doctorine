@@ -1,0 +1,300 @@
+import { describe, expect, it } from 'vitest';
+import { executarFila, type LoteDaFila, type OpcoesFila } from './automatico.js';
+import { ErroTraducao } from './erro.js';
+import type { Lote } from './rascunho.js';
+import { Rodizio, type Credencial } from './rodizio.js';
+
+const lote: Lote = { regras: 'r', glossario: [], itens: [{ i: 1, id: 'a'.repeat(16), en: 'x' }] };
+const cred = (n: number, modelo = 'm'): Credencial => ({
+  chave: `k${n}`,
+  modelo,
+  rotulo: `chave ${n} · ${modelo}`,
+});
+const ok = () =>
+  new Response(
+    JSON.stringify({ candidates: [{ content: { parts: [{ text: '[{"i":1,"pt":"x"}]' }] } }] }),
+    { status: 200 },
+  );
+const limite = (corpo: string) => new Response(corpo, { status: 429 });
+const recusada = () => new Response('{"error":{"message":"permission denied"}}', { status: 403 });
+
+/** Relógio de mentira: `esperar` só anda o tempo, sem dormir de verdade. */
+function ambiente() {
+  let t = 0;
+  const esperas: number[] = [];
+  return {
+    esperas,
+    agora: () => t,
+    esperar: async (ms: number) => {
+      esperas.push(ms);
+      t += ms;
+    },
+  };
+}
+/** Responde na ordem do roteiro e anota a chave de cada pedido. */
+function roteiro(passos: Array<() => Response>) {
+  const chaves: string[] = [];
+  const f = (async (_url: string, init: RequestInit) => {
+    chaves.push((init.headers as Record<string, string>)['x-goog-api-key'] as string);
+    const passo = passos.shift();
+    if (passo === undefined) throw new Error('o roteiro acabou');
+    return passo();
+  }) as unknown as typeof fetch;
+  return { f, chaves };
+}
+/** Fila com `n` lotes que saem da fila quando aplicados. */
+function fila(n = 1) {
+  let pendentes = n;
+  const modelos: Array<string | undefined> = [];
+  const obterFila = (): LoteDaFila[] =>
+    Array.from({ length: pendentes }, () => ({
+      lote,
+      aplicar: (_resposta: string, modelo: string | undefined) => {
+        pendentes--;
+        modelos.push(modelo);
+        return { gravados: 1, rejeitados: 0 };
+      },
+    }));
+  return { obterFila, modelos };
+}
+type Opcoes = Pick<OpcoesFila, 'credenciais' | 'obterFila'> &
+  Partial<OpcoesFila> & { logs?: string[] };
+const base = (o: Opcoes): OpcoesFila => ({
+  provedor: 'gemini',
+  pausaMs: 0,
+  ateAcabar: false,
+  gravar: () => undefined,
+  log: (l: string) => o.logs?.push(l),
+  ...o,
+});
+
+describe('executarFila', () => {
+  it('em limite por minuto troca de chave e refaz o mesmo lote, sem esperar', async () => {
+    const amb = ambiente();
+    const r = roteiro([() => limite('{"retryDelay":"20s"}'), ok]);
+    const logs: string[] = [];
+    const f = fila();
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1), cred(2)],
+        obterFila: f.obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        logs,
+      }),
+    );
+    expect(r.chaves).toEqual(['k1', 'k2']);
+    expect(resumo).toMatchObject({ gravados: 1, passadas: 1 });
+    expect(amb.esperas).toEqual([]);
+    expect(logs.join('\n')).toMatch(/chave 1 · m: limite por minuto; trocando/);
+    expect(logs.join('\n')).not.toMatch(/k1|k2/); // a chave nunca vai para a tela
+  });
+
+  it('com ateAcabar, quando todas batem o limite do dia, espera e volta sozinho', async () => {
+    const amb = ambiente();
+    const dia = () => limite('{"error":{"details":[{"quotaId":"RequestsPerDayPerProject"}]}}');
+    const r = roteiro([dia, dia, ok]);
+    const f = fila();
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1), cred(2)],
+        obterFila: f.obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        ateAcabar: true,
+      }),
+    );
+    expect(r.chaves).toEqual(['k1', 'k2', 'k1']);
+    expect(amb.esperas).toEqual([1_800_000]);
+    expect(resumo.gravados).toBe(1);
+    expect(resumo.interrompido).toBeUndefined();
+  });
+
+  it('sem ateAcabar, limite do dia para a execução com o motivo e sem perder nada', async () => {
+    const amb = ambiente();
+    const r = roteiro([() => limite('RequestsPerDay')]);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: fila().obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+      }),
+    );
+    expect(resumo).toMatchObject({ gravados: 0, motivo: 'limite' });
+    expect(resumo.interrompido).toMatch(/--ate-acabar/);
+    expect(amb.esperas).toEqual([]);
+  });
+
+  it('sem ateAcabar, limite curto (por minuto) é esperado e a execução segue', async () => {
+    const amb = ambiente();
+    const r = roteiro([() => limite('{"retryDelay":"13s"}'), ok]);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: fila().obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+      }),
+    );
+    expect(amb.esperas).toEqual([14_000]);
+    expect(r.chaves).toEqual(['k1', 'k1']);
+    expect(resumo.gravados).toBe(1);
+  });
+
+  it('chave recusada sai do rodízio; se todas forem recusadas, para com motivo "chaves"', async () => {
+    const amb = ambiente();
+    const logs: string[] = [];
+    const r = roteiro([recusada, ok]);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1), cred(2)],
+        obterFila: fila().obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        logs,
+      }),
+    );
+    expect(resumo.gravados).toBe(1);
+    expect(logs.join('\n')).toMatch(/chave 1 · m: chave recusada pela API; removida do rodízio/);
+
+    const r2 = roteiro([recusada]);
+    const todas = await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: fila().obterFila,
+        fetch: r2.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+      }),
+    );
+    expect(todas).toMatchObject({ gravados: 0, motivo: 'chaves' });
+  });
+
+  it('o modelo usado em cada lote chega a quem grava', async () => {
+    const amb = ambiente();
+    const r = roteiro([ok, ok, ok]);
+    const f = fila(3);
+    await executarFila(
+      base({
+        credenciais: [cred(1, 'a'), cred(1, 'b')],
+        obterFila: f.obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+      }),
+    );
+    expect(f.modelos).toEqual(['a', 'b', 'a']);
+  });
+
+  it('resposta que não é JSON descarta o lote e a execução continua', async () => {
+    const amb = ambiente();
+    const r = roteiro([ok]);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: () => [
+          {
+            lote,
+            aplicar: () => {
+              throw new ErroTraducao('a resposta não é JSON válido');
+            },
+          },
+        ],
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+      }),
+    );
+    expect(resumo).toMatchObject({ gravados: 0, descartados: 1, passadas: 1 });
+  });
+
+  it('com ateAcabar, refaz uma passada para o que ficou pendente e para quando não há progresso', async () => {
+    const amb = ambiente();
+    const r = roteiro([ok, ok, ok]);
+    let aPendente = true;
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: () => [
+          ...(aPendente
+            ? [
+                {
+                  lote,
+                  aplicar: () => {
+                    aPendente = false;
+                    return { gravados: 1, rejeitados: 0 };
+                  },
+                },
+              ]
+            : []),
+          // este nunca passa na validação: volta na passada seguinte e não insiste
+          { lote, aplicar: () => ({ gravados: 0, rejeitados: 1 }) },
+        ],
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        ateAcabar: true,
+      }),
+    );
+    expect(resumo).toMatchObject({ gravados: 1, rejeitados: 2, passadas: 2 });
+    expect(r.chaves).toHaveLength(3);
+  });
+
+  it('espera a pausa entre os lotes', async () => {
+    const amb = ambiente();
+    const r = roteiro([ok, ok]);
+    await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: fila(2).obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        pausaMs: 500,
+      }),
+    );
+    expect(amb.esperas).toEqual([500]);
+  });
+});
+
+describe('Rodizio', () => {
+  it('gira entre as credenciais, pula as bloqueadas e volta quando o bloqueio vence', () => {
+    let t = 0;
+    const [a, b, c] = [cred(1), cred(2), cred(3)] as [Credencial, Credencial, Credencial];
+    const r = new Rodizio([a, b, c], () => t);
+    expect([r.proxima(), r.proxima(), r.proxima(), r.proxima()]).toEqual([a, b, c, a]);
+    r.bloquear(b, 5000);
+    expect([r.proxima(), r.proxima()]).toEqual([c, a]);
+    t = 5000;
+    expect(r.proxima()).toBe(b);
+  });
+  it('sem credencial livre, diz quanto falta; chave morta não volta', () => {
+    let t = 0;
+    const [a, b] = [cred(1), cred(2)] as [Credencial, Credencial];
+    const r = new Rodizio([a, b], () => t);
+    r.bloquear(a, 30_000);
+    r.bloquear(b, 10_000);
+    expect(r.proxima()).toBeUndefined();
+    expect(r.esperaAteLiberar()).toBe(10_000);
+    r.matar(b);
+    expect(r.esperaAteLiberar()).toBe(30_000);
+    t = 30_000;
+    expect(r.proxima()).toBe(a);
+    r.matar(a);
+    expect(r.esperaAteLiberar()).toBeUndefined();
+    expect(r.vivas).toBe(0);
+  });
+  it('conta falhas seguidas e zera quando funciona', () => {
+    const a = cred(1);
+    const r = new Rodizio([a]);
+    expect([r.falhou(a), r.falhou(a)]).toEqual([1, 2]);
+    r.funcionou(a);
+    expect(r.falhou(a)).toBe(1);
+  });
+});
