@@ -5,5 +5,6 @@ export * from './textos.js';
 export * from './memoria.js';
 export * from './validar.js';
 export * from './rascunho.js';
+export * from './padroes.js';
 export * from './resumo.js';
 export * from './entrada.js';

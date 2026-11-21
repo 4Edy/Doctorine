@@ -6,6 +6,15 @@ import { ErroTraducao } from './erro.js';
 import { lerEntradaCompleta } from './entrada.js';
 import { lerGlossario } from './glossario.js';
 import { Memoria } from './memoria.js';
+import {
+  agruparPorPadrao,
+  aplicarPorPadrao,
+  montarLoteDePadroes,
+  padroesPendentes,
+  relatorioDePadroes,
+  relatorioEmMarkdown,
+  type ResultadoPadroes,
+} from './padroes.js';
 import { criarProtetor } from './protecao.js';
 import {
   aplicarTraducoes,
@@ -15,8 +24,10 @@ import {
   PROVEDORES,
   type Provedor,
   pendentes,
+  promptDoLote,
   TAMANHO_LOTE_PADRAO,
   traduzirLoteViaApi,
+  type Lote,
   type ResultadoAplicacao,
 } from './rascunho.js';
 import { resumir, resumoEmMarkdown } from './resumo.js';
@@ -34,8 +45,9 @@ Comandos:
   glossario               confere data/traducao/glossario.json (não precisa dos dados; roda na CI)
   extrair                 lista os textos distintos em data/processed/traducao/<versão>/unidades.jsonl
   status                  situação por gravidade: sem tradução, não revisado, revisado, corrigido
-  exportar                grava lotes em data/traducao/lotes/ para traduzir fora (por exemplo, no chat)
-  importar <arquivo>      valida e grava traduções de um lote traduzido ([{id, pt}] ou {itens: [...]})
+  padroes                 mede quantos textos são o mesmo padrão com nomes diferentes; grava data/traducao/padroes.md
+  exportar                grava lotes em data/traducao/lotes/ (.json e .txt para colar no chat); com --padroes, um item por padrão
+  importar <arquivo>      valida e grava traduções de um lote traduzido ([{id, pt}] ou {itens: [...]}); id de padrão vale para todos os textos dele
   rascunhar               traduz por uma API de modelo (Anthropic, Gemini, Groq...); retomável, mais grave primeiro
   validar                 confere toda a memória contra o glossário e os marcadores (sai com 1 se houver erro)
   comparar                grava data/traducao/comparacao.md com inglês e português lado a lado (--limite n, padrão 20)
@@ -44,7 +56,8 @@ Comandos:
 Opções:
   --raiz <pasta>          raiz do repositório (padrão: pasta atual)
   --lote <n>              textos por lote (padrão ${TAMANHO_LOTE_PADRAO})
-  --limite <n>            máximo de textos nesta execução (exportar: padrão 1 lote; rascunhar: padrão todos)
+  --limite <n>            máximo de textos (ou de padrões, com --padroes) nesta execução (exportar: padrão 1 lote; rascunhar: padrão todos)
+  --padroes               exportar: um item por padrão de frase, mais grave e mais repetido primeiro
   --provedor <nome>       rascunhar: anthropic (padrão), gemini, groq, cerebras, openrouter, github, mistral, openai
   --chave-env <NOME>      rascunhar: variável de ambiente com a chave (padrão por provedor)
   --pausa <ms>            rascunhar: espera entre lotes (planos gratuitos limitam pedidos por minuto)
@@ -79,10 +92,23 @@ function carregarUnidades(
   return { unidades: extrairUnidades(e.textos), protetor: criarProtetor(e.nomes), entrada: e };
 }
 
-function mostrarResultado(r: ResultadoAplicacao): void {
+function gravarLote(pasta: string, lote: Lote): string {
+  const n = readdirSync(pasta).filter((f) => /^lote-\d+\.json$/.test(f)).length + 1;
+  const base = `lote-${String(n).padStart(4, '0')}`;
+  writeFileSync(join(pasta, `${base}.json`), JSON.stringify(lote, null, 2) + '\n');
+  writeFileSync(join(pasta, `${base}.txt`), promptDoLote(lote));
+  return base;
+}
+
+function mostrarResultado(r: ResultadoAplicacao | ResultadoPadroes): void {
   console.log(
     `gravados: ${r.gravados}; rejeitados: ${r.rejeitados.length}; sem tradução na resposta: ${r.faltando.length}; ids desconhecidos: ${r.desconhecidos.length}; com aviso: ${r.avisos.length}`,
   );
+  if ('padroes' in r && r.padroes > 0) {
+    console.log(
+      `padrões aceitos: ${r.padroes} (textos já revisados ou corrigidos, preservados: ${r.protegidos}; já com esta tradução: ${r.iguais})`,
+    );
+  }
   for (const x of r.rejeitados.slice(0, 10)) {
     console.log(`  rejeitado ${x.id}: ${x.problemas.map((p) => p.detalhe).join('; ')}`);
   }
@@ -105,6 +131,7 @@ export async function executar(argv: readonly string[]): Promise<number> {
       manejo: { type: 'string' },
       pares: { type: 'string' },
       ddinter: { type: 'string' },
+      padroes: { type: 'boolean' },
       ajuda: { type: 'boolean', short: 'h' },
     },
   });
@@ -156,21 +183,40 @@ export async function executar(argv: readonly string[]): Promise<number> {
       console.log(resumoEmMarkdown(resumir(unidades, ctx.memoria)));
       return 0;
     }
+    case 'padroes': {
+      const rel = relatorioDePadroes(agruparPorPadrao(unidades, protetor), ctx.memoria);
+      const md = relatorioEmMarkdown(rel);
+      mkdirSync(join(raiz, 'data', 'traducao'), { recursive: true });
+      const saidaMd = join(raiz, 'data', 'traducao', 'padroes.md');
+      writeFileSync(saidaMd, md + '\n');
+      console.log(md);
+      console.log(`\nrelatório gravado em ${saidaMd}`);
+      return 0;
+    }
     case 'exportar': {
-      const fila = pendentes(unidades, ctx.memoria);
-      const maximo = limite ?? tamanhoLote;
       const pasta = join(raiz, 'data', 'traducao', 'lotes');
       mkdirSync(pasta, { recursive: true });
-      let n = existsSync(pasta)
-        ? readdirSync(pasta).filter((f) => /^lote-\d+\.json$/.test(f)).length
-        : 0;
+      const maximo = limite ?? tamanhoLote;
+      if (values.padroes === true) {
+        const fila = padroesPendentes(agruparPorPadrao(unidades, protetor), ctx.memoria);
+        const escolhidos = fila.slice(0, maximo);
+        for (let k = 0; k < escolhidos.length; k += tamanhoLote) {
+          const parte = escolhidos.slice(k, k + tamanhoLote);
+          const base = gravarLote(pasta, montarLoteDePadroes(parte, g));
+          const cobre = parte.reduce((s, p) => s + p.unidades.length, 0);
+          console.log(`${base}: ${parte.length} padrões (cobrem ${cobre} textos)`);
+        }
+        console.log(
+          `padrões pendentes: ${fila.length}; exportados: ${escolhidos.length}. Cole o .txt do lote no chat e importe a resposta`,
+        );
+        return 0;
+      }
+      const fila = pendentes(unidades, ctx.memoria);
       const escolhidos = fila.slice(0, maximo);
       for (let k = 0; k < escolhidos.length; k += tamanhoLote) {
-        const lote = montarLote(escolhidos.slice(k, k + tamanhoLote), protetor, g);
-        n++;
-        const nome = `lote-${String(n).padStart(4, '0')}.json`;
-        writeFileSync(join(pasta, nome), JSON.stringify(lote, null, 2) + '\n');
-        console.log(`${nome}: ${lote.itens.length} textos`);
+        const lote = montarLote(escolhidos.slice(k, k + tamanhoLote), protetor, g, 'arquivo');
+        const base = gravarLote(pasta, lote);
+        console.log(`${base}: ${lote.itens.length} textos`);
       }
       console.log(`pendentes: ${fila.length}; exportados: ${escolhidos.length}`);
       return 0;
@@ -182,21 +228,38 @@ export async function executar(argv: readonly string[]): Promise<number> {
       if (!existsSync(arquivo)) throw new ErroTraducao(`arquivo não encontrado: ${arquivo}`);
       const traducoes = lerRespostaJson(readFileSync(arquivo, 'utf8'));
       const porId = new Map(unidades.map((u) => [u.id, u]));
-      const usadas = traducoes.flatMap((t) =>
-        t.id !== undefined && porId.has(t.id) ? [porId.get(t.id) as UnidadeTexto] : [],
+      const grupoPorId = new Map(agruparPorPadrao(unidades, protetor).map((p) => [p.id, p]));
+      const comId = traducoes.flatMap((t) => (t.id !== undefined ? [{ id: t.id, pt: t.pt }] : []));
+      // id de texto (lote comum, ou padrão de um membro só) segue o caminho de sempre; id de padrão
+      // com vários textos vale para todos eles. Id que não é de nenhum dos dois volta como desconhecido.
+      const dePadrao = comId.filter((t) => !porId.has(t.id) && grupoPorId.has(t.id));
+      const deTexto = comId.filter((t) => porId.has(t.id) || !grupoPorId.has(t.id));
+      const usadas = deTexto.flatMap((t) =>
+        porId.has(t.id) ? [porId.get(t.id) as UnidadeTexto] : [],
       );
-      const lote = montarLote(usadas, protetor, g);
       // a posição `i` do arquivo não vale aqui: o vínculo é sempre pelo id
-      const r = aplicarTraducoes(
-        lote,
-        traducoes.filter((t) => t.id !== undefined).map((t) => ({ id: t.id as string, pt: t.pt })),
+      const meta = { modelo: values.modelo ?? 'manual', data: hoje() };
+      const rTexto = aplicarTraducoes(
+        montarLote(usadas, protetor, g),
+        deTexto,
         ctx.memoria,
         g,
-        { modelo: values.modelo ?? 'manual', data: hoje() },
+        meta,
       );
-      const semId = traducoes.length - traducoes.filter((t) => t.id !== undefined).length;
+      const rPadrao = aplicarPorPadrao([...grupoPorId.values()], dePadrao, ctx.memoria, g, meta);
+      const semId = traducoes.length - comId.length;
       if (semId > 0) console.log(`ignorados ${semId} item(ns) sem "id" (importar liga só por id)`);
       ctx.memoria.gravar();
+      const r: ResultadoPadroes = {
+        gravados: rTexto.gravados + rPadrao.gravados,
+        rejeitados: [...rTexto.rejeitados, ...rPadrao.rejeitados],
+        avisos: [...rTexto.avisos, ...rPadrao.avisos],
+        faltando: rTexto.faltando,
+        desconhecidos: [...rTexto.desconhecidos, ...rPadrao.desconhecidos],
+        padroes: rPadrao.padroes,
+        protegidos: rPadrao.protegidos,
+        iguais: rPadrao.iguais,
+      };
       mostrarResultado(r);
       return r.rejeitados.length > 0 || r.desconhecidos.length > 0 ? 1 : 0;
     }

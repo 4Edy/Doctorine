@@ -163,6 +163,92 @@ describe('CLI do P8', () => {
     expect(md).toContain('**EN:** Warfarin may cause bleeding');
     expect(md).toContain('**PT:** Warfarin pode causar sangramento');
   });
+  it('exportar grava também o .txt para colar no chat e pede a resposta por id (é só por ele que importar liga)', async () => {
+    await rodar('exportar', '--limite', '50');
+    const dir = join(raiz, 'data', 'traducao', 'lotes');
+    expect(readdirSync(dir).sort()).toEqual(['lote-0001.json', 'lote-0001.txt']);
+    const prompt = readFileSync(join(dir, 'lote-0001.txt'), 'utf8');
+    expect(prompt).toMatch(/\[\{"id": "<id do item, copiado exatamente>"/);
+    expect(prompt).toContain('Itens (JSON):');
+    expect(prompt).toContain('[[F1]] may cause bleeding when used with other drugs.');
+    expect(prompt).not.toContain('Warfarin');
+  });
+  it('padroes mede; exportar --padroes junta textos que só diferem nos nomes; importar espalha a tradução', async () => {
+    const dirSite = join(raiz, 'data', 'processed', 'ddinter-site', '333333333333');
+    const extra = ['Ethanol', 'Moexipril'].map((nome, k) => ({
+      id: 11 + k,
+      nivel: 'Moderate',
+      texto: `${nome} may cause bleeding when used with other drugs.`,
+      mecanismos: [],
+      proveniencia: { arquivo: 'severity_2.csv', linha: 2 + k },
+    }));
+    appendFileSync(
+      join(dirSite, 'textos-interacao.jsonl'),
+      extra.map((x) => JSON.stringify(x)).join('\n') + '\n',
+    );
+    expect(await rodar('padroes')).toBe(0);
+    // 7 textos distintos, 5 padrões: os 3 textos "... may cause bleeding ..." viram um só
+    expect(texto()).toMatch(/\| Total \| 7 \| 5 \| 7 \| 5 \|/);
+    expect(texto()).toMatch(/bastam 5 traduções/);
+    const md = readFileSync(join(raiz, 'data', 'traducao', 'padroes.md'), 'utf8');
+    expect(md).toContain('[[F1]] may cause bleeding when used with other drugs.');
+    saida.length = 0;
+
+    await rodar('exportar', '--padroes', '--limite', '50');
+    expect(texto()).toMatch(/\d+ padrões \(cobrem \d+ textos\)/);
+    const dir = join(raiz, 'data', 'traducao', 'lotes');
+    const lote = JSON.parse(readFileSync(join(dir, 'lote-0001.json'), 'utf8')) as {
+      itens: Array<{ id: string; en: string; n: number }>;
+    };
+    const padrao = lote.itens.find((i) =>
+      i.en.startsWith('[[F1]] may cause bleeding when used with other drugs'),
+    ) as { id: string; n: number };
+    expect(padrao.n).toBe(3);
+
+    const resp = join(raiz, 'padroes.json');
+    writeFileSync(
+      resp,
+      JSON.stringify([
+        {
+          id: padrao.id,
+          pt: '[[F1]] pode causar sangramento quando usado com outros medicamentos.',
+        },
+      ]),
+    );
+    saida.length = 0;
+    expect(await rodar('importar', resp, '--modelo', 'chat')).toBe(0);
+    expect(texto()).toMatch(/gravados: 3; rejeitados: 0/);
+    expect(texto()).toMatch(/padrões aceitos: 1/);
+    const mem = new Memoria(join(raiz, 'data', 'traducao', 'memoria.jsonl'));
+    expect(mem.tamanho).toBe(3);
+    expect([...mem.todos()].every((e) => e.status === 'nao-revisado')).toBe(true);
+    expect(await rodar('validar')).toBe(0);
+
+    // o texto de um membro mostra o nome dele de volta
+    await rodar('comparar');
+    const cmp = readFileSync(join(raiz, 'data', 'traducao', 'comparacao.md'), 'utf8');
+    expect(cmp).toContain('**PT:** Ethanol pode causar sangramento');
+    expect(cmp).toContain('**PT:** Moexipril pode causar sangramento');
+    // o que já está traduzido não volta na fila de padrões
+    saida.length = 0;
+    await rodar('exportar', '--padroes', '--limite', '50');
+    const outro = JSON.parse(readFileSync(join(dir, 'lote-0002.json'), 'utf8')) as {
+      itens: Array<{ id: string }>;
+    };
+    expect(outro.itens.some((i) => i.id === padrao.id)).toBe(false);
+  });
+  it('importar rejeita o padrão que perdeu o marcador e não grava nenhum texto dele', async () => {
+    await rodar('exportar', '--padroes', '--limite', '50');
+    const lote = JSON.parse(
+      readFileSync(join(raiz, 'data', 'traducao', 'lotes', 'lote-0001.json'), 'utf8'),
+    ) as { itens: Array<{ id: string; en: string }> };
+    const alvo = lote.itens.find((i) => i.en.includes('[[F1]]')) as { id: string };
+    const resp = join(raiz, 'ruim.json');
+    writeFileSync(resp, JSON.stringify([{ id: alvo.id, pt: 'Sangramento sem nome.' }]));
+    expect(await rodar('importar', resp)).toBe(1);
+    expect(texto()).toMatch(/rejeitados: 1/);
+    expect(new Memoria(join(raiz, 'data', 'traducao', 'memoria.jsonl')).tamanho).toBe(0);
+  });
   it('rascunhar exige a chave da API; comando desconhecido sai com 2', async () => {
     const chave = process.env['ANTHROPIC_API_KEY'];
     delete process.env['ANTHROPIC_API_KEY'];

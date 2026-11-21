@@ -71,12 +71,43 @@ pnpm pipeline:traducao validar               # confere a memória inteira (sai c
 pnpm pipeline:traducao mostrar <id>          # texto, histórico e nomes restaurados
 ```
 
-Dois caminhos para o rascunho, com a mesma validação:
+### Por padrão de frase (o caminho mais rápido)
+
+Quase todo texto do DDInter é um modelo com nomes de fármaco no meio. Depois que os nomes viram
+marcadores, textos que só diferem nos nomes ficam idênticos: um **padrão**. Traduz-se o padrão uma
+vez e a tradução vale para todos os textos dele.
+
+```bash
+pnpm pipeline:traducao padroes                          # mede (grava data/traducao/padroes.md)
+pnpm pipeline:traducao exportar --padroes --lote 40 --limite 400   # 10 lotes de padrões
+pnpm pipeline:traducao importar resposta.json --modelo chat
+```
+
+- O id de um padrão é o hash do texto com marcadores (se o texto não tem nome de fármaco, é o
+  próprio id do texto). `exportar --padroes` ordena por gravidade e, dentro dela, pelos padrões que
+  cobrem mais textos; cada item traz `n`, quantos textos a tradução vai cobrir.
+- `importar` reconhece sozinho o id de padrão: valida **uma vez** contra o padrão (mesmas regras:
+  marcadores, glossário) e grava a mesma tradução, como `nao-revisado`, em todos os textos dele.
+  Tradução que reprova não é gravada em nenhum. Texto já `revisado` ou `corrigido` nunca é
+  sobrescrito; rascunho anterior é substituído (a memória guarda a versão antiga), para o padrão
+  ficar uniforme.
+- Cada lote sai em dois arquivos: `lote-NNNN.json` (registro) e `lote-NNNN.txt`, que já tem
+  instruções, glossário e itens e é só colar no chat. Peça a resposta em JSON, sem texto fora dele;
+  se o chat cortar a resposta no meio, peça "continue a partir do item X" ou use `--lote` menor.
+- Na revisão (P9), revisar um padrão revisa todos os textos dele: vale revisar por padrão, não por
+  texto. Hoje a memória guarda uma tradução por texto; o agrupamento sai de `agruparPorPadrao`.
+- O relatório `padroes` também estima o ganho de ir além, traduzindo frase a frase (útil para os
+  textos de manejo, que são parágrafos). A estimativa só decide se vale; a tradução por frase não
+  existe ainda.
+
+### Os dois caminhos para o rascunho
+
+Os dois usam a mesma validação:
 
 1. **Lote por arquivo (sem custo de API):** `exportar` gera um JSON com as regras, os termos do
-   glossário que aparecem e os itens (`i`, `id`, `en` já com marcadores). Quem traduz (por exemplo,
-   um chat) devolve `[{"id": "...", "pt": "..."}]` ou `{"itens": [...]}` e `importar` liga **só pelo
-   `id`**.
+   glossário que aparecem e os itens (`i`, `id`, `en` já com marcadores), mais o `.txt` para colar.
+   Quem traduz (por exemplo, um chat) devolve `[{"id": "...", "pt": "..."}]` ou `{"itens": [...]}`
+   e `importar` liga **só pelo `id`** (as regras do lote em arquivo já pedem a resposta por `id`).
 2. **API:** `rascunhar` manda lotes (padrão 20 textos) a uma API de modelo, grava cada lote ao
    terminar (pode interromper e retomar) e, em 429 ou 5xx, espera e tenta de novo (10, 20, 40 e 80 s)
    antes de parar sem insistir. Rode primeiro com `--limite 40` e confira a amostra.

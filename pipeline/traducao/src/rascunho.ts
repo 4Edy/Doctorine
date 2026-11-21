@@ -9,7 +9,7 @@ import { temErro, validarTraducao, type Problema } from './validar.js';
 export const MODELO_PADRAO = 'claude-sonnet-5-5';
 export const TAMANHO_LOTE_PADRAO = 20;
 
-export const REGRAS = [
+const REGRAS_COMUNS = [
   'Traduza do inglês para o português do Brasil, em registro técnico de farmácia clínica.',
   'Os marcadores [[F1]], [[F2]]... representam nomes de fármacos. Copie cada um exatamente como está, na mesma quantidade; nunca os traduza, remova, junte ou invente.',
   'Não coloque artigo (o, a, os, as) nem contração (do, da, no, na, pelo, pela) diretamente antes de um marcador, e evite concordância de gênero com ele (particípio, adjetivo): o gênero do nome em português só se conhece depois. Escreva "o uso de [[F1]]", "a dose de [[F1]]", "[[F1]] é eliminado pelos rins" (sem artigo), reformulando a frase se for preciso.',
@@ -17,7 +17,16 @@ export const REGRAS = [
   'Use os termos do glossário quando o termo em inglês aparecer.',
   'Não acrescente, omita nem suavize nenhuma informação clínica (gravidade, mecanismo, conduta, doses, números, unidades). Não explique nem comente.',
   'Mantenha siglas (CYP3A4, QT, INR etc.), números e unidades como estão.',
+];
+/** Regras enviadas por API: a resposta liga pela posição `i` (curta, gasta menos tokens). */
+export const REGRAS = [
+  ...REGRAS_COMUNS,
   'Devolva somente JSON: uma lista [{"i": <número do item>, "pt": "<tradução>"}], um objeto por item, sem texto fora do JSON.',
+].join('\n');
+/** Regras dos lotes em arquivo (colados num chat): `importar` liga só pelo `id`, então a resposta precisa dele. */
+export const REGRAS_ARQUIVO = [
+  ...REGRAS_COMUNS,
+  'Devolva somente JSON: uma lista [{"id": "<id do item, copiado exatamente>", "pt": "<tradução>"}], um objeto por item, sem texto fora do JSON. Não omita nenhum item.',
 ].join('\n');
 
 export interface ItemLote {
@@ -26,6 +35,8 @@ export interface ItemLote {
   id: string;
   /** Texto em inglês com os nomes de fármaco já trocados por marcadores. */
   en: string;
+  /** Lote por padrão: quantos textos distintos esta tradução vai cobrir. */
+  n?: number;
 }
 export interface Lote {
   regras: string;
@@ -38,18 +49,51 @@ export function pendentes(unidades: readonly UnidadeTexto[], memoria: Memoria): 
   return unidades.filter((u) => memoria.estado(u.id) === undefined);
 }
 
-export function montarLote(
-  unidades: readonly UnidadeTexto[],
-  protetor: Protetor,
+/** Só os termos do glossário que aparecem nos itens, para não gastar contexto à toa. */
+export function glossarioDosItens(
+  itens: ReadonlyArray<{ en: string }>,
   g: Glossario,
-): Lote {
-  const itens = unidades.map((u, k) => ({ i: k + 1, id: u.id, en: protetor.proteger(u.en).texto }));
-  // só os termos que aparecem neste lote, para não gastar contexto à toa
+): Array<{ en: string; pt: string }> {
   const usados = new Map<string, { en: string; pt: string }>();
   for (const it of itens) {
     for (const t of termosNoTexto(it.en, g)) usados.set(t.en, { en: t.en, pt: t.pt });
   }
-  return { regras: REGRAS, glossario: [...usados.values()], itens };
+  return [...usados.values()];
+}
+
+/**
+ * `formato` 'api' (padrão): regras que pedem a resposta por posição `i`. 'arquivo': lote para colar
+ * num chat, cuja resposta tem de trazer o `id` (é só por ele que `importar` liga a tradução).
+ */
+export function montarLote(
+  unidades: readonly UnidadeTexto[],
+  protetor: Protetor,
+  g: Glossario,
+  formato: 'api' | 'arquivo' = 'api',
+): Lote {
+  const itens = unidades.map((u, k) => ({ i: k + 1, id: u.id, en: protetor.proteger(u.en).texto }));
+  return {
+    regras: formato === 'arquivo' ? REGRAS_ARQUIVO : REGRAS,
+    glossario: glossarioDosItens(itens, g),
+    itens,
+  };
+}
+
+/** Texto pronto para colar num chat: instruções, glossário e os itens (id + inglês). */
+export function promptDoLote(lote: Lote): string {
+  return [
+    'Instruções:',
+    lote.regras,
+    '',
+    'Glossário:',
+    lote.glossario.length === 0
+      ? '(nenhum termo neste lote)'
+      : lote.glossario.map((t) => `- ${t.en} → ${t.pt}`).join('\n'),
+    '',
+    'Itens (JSON):',
+    JSON.stringify(lote.itens.map((it) => ({ id: it.id, en: it.en }))),
+    '',
+  ].join('\n');
 }
 
 /** Extrai a lista de traduções de uma resposta (aceita cerca de código ao redor do JSON). */
