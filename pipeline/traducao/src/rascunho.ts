@@ -1,4 +1,4 @@
-import { ErroChaveInvalida, ErroLimite, ErroTraducao } from './erro.js';
+import { ErroChaveInvalida, ErroLimite, ErroModeloInvalido, ErroTraducao } from './erro.js';
 import type { Glossario } from './glossario.js';
 import { termosNoTexto } from './glossario.js';
 import type { Memoria } from './memoria.js';
@@ -409,7 +409,17 @@ export async function traduzirLoteViaApi(lote: Lote, o: OpcoesApi): Promise<stri
         resp.status === 401 ||
         resp.status === 403 ||
         (resp.status === 400 && /API key not valid|API_KEY_INVALID/i.test(bruto));
-      throw new (chaveRecusada ? ErroChaveInvalida : ErroTraducao)(
+      // 400 ou 404 que fala do modelo (nome fora do formato, não encontrado, sem suporte)
+      const modeloRecusado =
+        !chaveRecusada &&
+        (resp.status === 400 || resp.status === 404) &&
+        /model/i.test(bruto) &&
+        /unexpected model name|not found|not supported|invalid model|unknown model|does not exist/i.test(
+          bruto,
+        );
+      throw new (
+        chaveRecusada ? ErroChaveInvalida : modeloRecusado ? ErroModeloInvalido : ErroTraducao
+      )(
         `API recusou o pedido (HTTP ${resp.status})${resp.status === 429 ? ': limite de uso atingido; o progresso está salvo, rode de novo mais tarde' : ''}${corpo === '' ? '' : `. Resposta: ${corpo}`}`,
       );
     }

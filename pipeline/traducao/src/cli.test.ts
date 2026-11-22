@@ -320,6 +320,27 @@ describe('CLI do P8', () => {
       ).toBe(true);
       expect(await rodar('validar')).toBe(0);
     });
+    it('aceita a lista de modelos com vírgula, com espaço ou com os dois (o PowerShell junta "a, b" em "a b")', async () => {
+      delete process.env['GEMINI_API_KEY'];
+      guardarChaves('AIza-segredo-1');
+      for (const lista of ['m1,m2', 'm1 m2', 'm1, m2']) {
+        saida.length = 0;
+        apiDeMentira();
+        // nenhuma resposta é aplicada em 0 pendentes? aqui só interessa o rótulo da rodada
+        await rodar(
+          'rascunhar',
+          '--provedor',
+          'gemini',
+          '--modelo',
+          lista,
+          '--padroes',
+          '--limite',
+          '1',
+        );
+        expect(texto()).toMatch(/1 chave\(s\) × 2 modelo\(s\) = 2 credencial\(is\)/);
+        vi.unstubAllGlobals();
+      }
+    });
     it('--ate-nivel Major traduz só os graves', async () => {
       delete process.env['GEMINI_API_KEY'];
       guardarChaves('AIza-segredo-1');
@@ -388,7 +409,7 @@ describe('CLI do P8', () => {
       );
       expect(await rodar('rascunhar', '--provedor', 'gemini', '--modelo', 'm1')).toBe(1);
       expect(texto()).toMatch(/chave recusada pela API; removida do rodízio/);
-      expect(texto()).toMatch(/parou: todas as chaves foram recusadas/);
+      expect(texto()).toMatch(/parou: a API recusou todas as combinações/);
     });
   });
   it('rascunhar exige a chave da API; comando desconhecido sai com 2', async () => {

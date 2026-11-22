@@ -67,7 +67,7 @@ Opções:
   --chave-env <NOME>      rascunhar: variável de ambiente com a chave (padrão por provedor)
   --pausa <ms>            rascunhar: espera entre lotes (planos gratuitos limitam pedidos por minuto)
   --url <endereço>        rascunhar: endereço base de outra API compatível com chat/completions
-  --modelo <nome>         rascunhar: modelo da API (padrão ${MODELO_PADRAO}); vários separados por vírgula, cada par chave×modelo tem cota própria; importar: rótulo gravado (padrão "manual")
+  --modelo <nome>         rascunhar: modelo da API (padrão ${MODELO_PADRAO}); vários separados por vírgula (sem espaço, ou entre aspas), cada par chave×modelo tem cota própria; importar: rótulo gravado (padrão "manual")
   --site/--manejo/--pares/--ddinter <versão>   versões das saídas processadas
 `;
 
@@ -315,8 +315,7 @@ export async function executar(argv: readonly string[]): Promise<number> {
       if (!Number.isFinite(pausa) || pausa < 0)
         throw new ErroTraducao('--pausa precisa ser um número de ms');
       const modelos = (values.modelo ?? (provedor === 'anthropic' ? MODELO_PADRAO : ''))
-        .split(',')
-        .map((m) => m.trim())
+        .split(/[\s,]+/) // o PowerShell junta "a, b" em "a b": aceita vírgula, espaço ou os dois
         .filter((m) => m !== '');
       if (modelos.length === 0) {
         throw new ErroTraducao(

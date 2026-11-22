@@ -21,3 +21,8 @@ export class ErroLimite extends ErroTraducao {
 export class ErroChaveInvalida extends ErroTraducao {
   override name = 'ErroChaveInvalida';
 }
+
+/** A API não aceita este modelo (nome errado, que não existe ou sem acesso): vale para todas as chaves. */
+export class ErroModeloInvalido extends ErroTraducao {
+  override name = 'ErroModeloInvalido';
+}

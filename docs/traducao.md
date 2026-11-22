@@ -128,9 +128,14 @@ bloqueio vence.
 3. **Rodar** (modelos separados por vírgula; confira os nomes no AI Studio, eles mudam):
 
 ```powershell
-pnpm pipeline:traducao rascunhar --provedor gemini --modelo modelo-a,modelo-b --padroes --lote 40 --ate-acabar --ate-nivel Major
+pnpm pipeline:traducao rascunhar --provedor gemini --modelo "modelo-a,modelo-b" --padroes --lote 40 --ate-acabar --ate-nivel Major
 ```
 
+- `--modelo`: vírgula entre os nomes, sem espaço depois dela, ou a lista entre aspas, como acima.
+  (O PowerShell transforma `a, b` em um único argumento `a b`; o comando já separa nos dois casos,
+  mas as aspas evitam surpresa.) Modelo que a API não aceita (nome errado, sem acesso) sai do
+  rodízio com qualquer chave e a execução segue com os outros; se nenhum for aceito, ela para na
+  hora dizendo isso.
 - `--padroes`: um item por padrão de frase (menos chamadas); sem ele, um item por texto.
 - `--ate-acabar`: não para no limite. Com limite por minuto, troca de chave; com o limite do dia
   em todas, espera (confere de novo a cada 30 min) e continua. Sem ele, a execução para no limite do

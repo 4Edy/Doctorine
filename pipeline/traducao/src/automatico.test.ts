@@ -176,6 +176,75 @@ describe('executarFila', () => {
     expect(todas).toMatchObject({ gravados: 0, motivo: 'chaves' });
   });
 
+  it('modelo recusado pela API sai do rodízio com qualquer chave; o outro modelo segue', async () => {
+    const amb = ambiente();
+    const logs: string[] = [];
+    const ruim = () =>
+      new Response(
+        '{"error":{"code":400,"message":"* GenerateContentRequest.model: unexpected model name format\\n"}}',
+        { status: 400 },
+      );
+    const r = roteiro([ruim, ok]);
+    const f = fila();
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1, 'a b'), cred(2, 'a b'), cred(1, 'bom'), cred(2, 'bom')],
+        obterFila: f.obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        logs,
+      }),
+    );
+    // um único pedido ruim bastou: as duas chaves do modelo "a b" saíram juntas
+    expect(r.chaves).toEqual(['k1', 'k1']);
+    expect(f.modelos).toEqual(['bom']);
+    expect(resumo.gravados).toBe(1);
+    expect(logs.join('\n')).toMatch(/modelo "a b" recusado pela API.*removido do rodízio/);
+    expect(amb.esperas).toEqual([]);
+  });
+
+  it('se todos os modelos forem recusados, para na hora, sem esperar nem repetir', async () => {
+    const amb = ambiente();
+    const r = roteiro([
+      () => new Response('model not found', { status: 404 }),
+      () => new Response('model not found', { status: 404 }),
+    ]);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1, 'x'), cred(1, 'y')],
+        obterFila: fila().obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        ateAcabar: true,
+      }),
+    );
+    expect(resumo).toMatchObject({ gravados: 0, motivo: 'chaves' });
+    expect(resumo.interrompido).toMatch(/nomes de modelo/);
+    expect(r.chaves).toHaveLength(2);
+    expect(amb.esperas).toEqual([]);
+  });
+
+  it('erro 400 que não fala do modelo continua sendo falha comum (não derruba o modelo)', async () => {
+    const amb = ambiente();
+    const r = roteiro([
+      () => new Response('{"error":{"message":"bad payload"}}', { status: 400 }),
+      ok,
+    ]);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1), cred(2)],
+        obterFila: fila().obterFila,
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+      }),
+    );
+    expect(resumo.gravados).toBe(1);
+    expect(r.chaves).toEqual(['k1', 'k2']);
+  });
+
   it('o modelo usado em cada lote chega a quem grava', async () => {
     const amb = ambiente();
     const r = roteiro([ok, ok, ok]);
@@ -289,6 +358,18 @@ describe('Rodizio', () => {
     r.matar(a);
     expect(r.esperaAteLiberar()).toBeUndefined();
     expect(r.vivas).toBe(0);
+  });
+  it('matarModelo tira todas as credenciais do modelo e só elas', () => {
+    const [a, b, c] = [cred(1, 'x'), cred(2, 'x'), cred(1, 'y')] as [
+      Credencial,
+      Credencial,
+      Credencial,
+    ];
+    const r = new Rodizio([a, b, c]);
+    expect(r.matarModelo('x')).toBe(2);
+    expect(r.matarModelo('x')).toBe(0);
+    expect(r.vivas).toBe(1);
+    expect([r.proxima(), r.proxima()]).toEqual([c, c]);
   });
   it('conta falhas seguidas e zera quando funciona', () => {
     const a = cred(1);

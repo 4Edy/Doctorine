@@ -44,6 +44,18 @@ export class Rodizio {
     this.mortas.add(c);
   }
 
+  /** Tira do rodízio todas as credenciais deste modelo (a API não o aceita, com qualquer chave). */
+  matarModelo(modelo: string | undefined): number {
+    let n = 0;
+    for (const c of this.credenciais) {
+      if (c.modelo === modelo && !this.mortas.has(c)) {
+        this.mortas.add(c);
+        n++;
+      }
+    }
+    return n;
+  }
+
   /** Conta uma falha sem ser de limite (rede, tempo esgotado, 5xx) e devolve quantas seguidas. */
   falhou(c: Credencial): number {
     const n = (this.falhas.get(c) ?? 0) + 1;

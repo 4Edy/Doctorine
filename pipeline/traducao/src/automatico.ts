@@ -1,4 +1,4 @@
-import { ErroChaveInvalida, ErroLimite, ErroTraducao } from './erro.js';
+import { ErroChaveInvalida, ErroLimite, ErroModeloInvalido, ErroTraducao } from './erro.js';
 import { traduzirLoteViaApi, type Lote, type Provedor } from './rascunho.js';
 import { Rodizio, type Credencial } from './rodizio.js';
 
@@ -85,7 +85,8 @@ export async function executarFila(o: OpcoesFila): Promise<ResumoFila> {
           if (espera === undefined) {
             return {
               ...total,
-              interrompido: 'todas as chaves foram recusadas pela API',
+              interrompido:
+                'a API recusou todas as combinações de chave e modelo (confira os nomes de modelo e as chaves)',
               motivo: 'chaves',
             };
           }
@@ -96,7 +97,7 @@ export async function executarFila(o: OpcoesFila): Promise<ResumoFila> {
               motivo: 'limite',
             };
           }
-          o.log(`todas as chaves no limite; aguardando ${minutos(espera)}`);
+          o.log(`nenhuma chave disponível agora (limite ou falhas); aguardando ${minutos(espera)}`);
           await esperar(espera);
           continue;
         }
@@ -118,6 +119,14 @@ export async function executarFila(o: OpcoesFila): Promise<ResumoFila> {
             rodizio.bloquear(cred, e.esperaMs);
             o.log(
               `${cred.rotulo}: limite ${e.diario ? 'do dia' : 'por minuto'}; trocando (volta em ~${minutos(e.esperaMs)})`,
+            );
+            continue;
+          }
+          if (e instanceof ErroModeloInvalido) {
+            const nome = cred.modelo ?? '(padrão)';
+            rodizio.matarModelo(cred.modelo);
+            o.log(
+              `modelo "${nome}" recusado pela API (nome errado ou sem acesso?): ${e.message}; removido do rodízio`,
             );
             continue;
           }
