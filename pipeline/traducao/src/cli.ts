@@ -10,6 +10,7 @@ import { Memoria } from './memoria.js';
 import {
   agruparPorPadrao,
   aplicarPorPadrao,
+  type GrupoPadrao,
   montarLoteDePadroes,
   padroesPendentes,
   relatorioDePadroes,
@@ -348,48 +349,64 @@ export async function executar(argv: readonly string[]): Promise<number> {
         return r;
       };
       const porPadrao = values.padroes === true;
-      const obterFila = (): LoteDaFila[] => {
-        if (porPadrao) {
-          const fila = padroesPendentes(agruparPorPadrao(unidades, protetor), ctx.memoria)
-            .filter((p) => p.prioridade <= nivelMax)
-            .slice(0, limite ?? Infinity);
-          return partes(fila).map((parte) => {
-            const lote = montarLoteDePadroes(parte, g, 'api');
-            return {
-              lote,
-              aplicar: (resposta, modelo) => {
-                const r = aplicarPorPadrao(
-                  parte,
-                  traducoesPorId(lote, lerRespostaJson(resposta)),
-                  ctx.memoria,
-                  g,
-                  meta(modelo),
-                );
-                return { gravados: r.gravados, rejeitados: r.rejeitados.length };
+      const dividirAoMeio = <T>(
+        parte: readonly T[],
+        criar: (p: T[]) => LoteDaFila,
+      ): Pick<LoteDaFila, 'dividir'> =>
+        parte.length <= 1
+          ? {}
+          : {
+              dividir: () => {
+                const meio = Math.ceil(parte.length / 2);
+                return [criar(parte.slice(0, meio)), criar(parte.slice(meio))];
               },
             };
-          });
-        }
-        const fila = pendentes(unidades, ctx.memoria)
-          .filter((u) => u.prioridade <= nivelMax)
-          .slice(0, limite ?? Infinity);
-        return partes(fila).map((parte) => {
-          const lote = montarLote(parte, protetor, g);
-          return {
-            lote,
-            aplicar: (resposta, modelo) => {
-              const r = aplicarTraducoes(
-                lote,
-                lerRespostaJson(resposta),
-                ctx.memoria,
-                g,
-                meta(modelo),
-              );
-              return { gravados: r.gravados, rejeitados: r.rejeitados.length };
-            },
-          };
-        });
+      const loteDePadroes = (parte: GrupoPadrao[]): LoteDaFila => {
+        const lote = montarLoteDePadroes(parte, g, 'api');
+        return {
+          lote,
+          aplicar: (resposta, modelo) => {
+            const r = aplicarPorPadrao(
+              parte,
+              traducoesPorId(lote, lerRespostaJson(resposta)),
+              ctx.memoria,
+              g,
+              meta(modelo),
+            );
+            return { gravados: r.gravados, rejeitados: r.rejeitados.length };
+          },
+          ...dividirAoMeio(parte, loteDePadroes),
+        };
       };
+      const loteDeTextos = (parte: UnidadeTexto[]): LoteDaFila => {
+        const lote = montarLote(parte, protetor, g);
+        return {
+          lote,
+          aplicar: (resposta, modelo) => {
+            const r = aplicarTraducoes(
+              lote,
+              lerRespostaJson(resposta),
+              ctx.memoria,
+              g,
+              meta(modelo),
+            );
+            return { gravados: r.gravados, rejeitados: r.rejeitados.length };
+          },
+          ...dividirAoMeio(parte, loteDeTextos),
+        };
+      };
+      const obterFila = (ignorar: ReadonlySet<string>): LoteDaFila[] =>
+        porPadrao
+          ? partes(
+              padroesPendentes(agruparPorPadrao(unidades, protetor), ctx.memoria)
+                .filter((p) => p.prioridade <= nivelMax && !ignorar.has(p.id))
+                .slice(0, limite ?? Infinity),
+            ).map(loteDePadroes)
+          : partes(
+              pendentes(unidades, ctx.memoria)
+                .filter((u) => u.prioridade <= nivelMax && !ignorar.has(u.id))
+                .slice(0, limite ?? Infinity),
+            ).map(loteDeTextos);
       console.log(
         `${chaves.length} chave(s) × ${modelos.length} modelo(s) = ${credenciais.length} credencial(is); ${porPadrao ? 'por padrão' : 'por texto'}; ${ateAcabar ? 'até acabar' : 'uma passada'}`,
       );
@@ -404,7 +421,7 @@ export async function executar(argv: readonly string[]): Promise<number> {
         log: (linha) => console.log(linha),
       });
       console.log(
-        `total: gravados ${resumo.gravados}, rejeitados ${resumo.rejeitados}, lotes descartados ${resumo.descartados} (rejeitados e descartados voltam na próxima execução)`,
+        `total: gravados ${resumo.gravados}, rejeitados ${resumo.rejeitados}, divisões de lote ${resumo.divisoes}, não traduzidos ${resumo.descartados} (rejeitados e não traduzidos continuam pendentes e voltam na próxima execução)`,
       );
       if (resumo.interrompido !== undefined) console.log(`parou: ${resumo.interrompido}`);
       return resumo.motivo === 'chaves' ? 1 : 0;

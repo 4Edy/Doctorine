@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { criarGlossario } from './glossario.js';
 import { Memoria } from './memoria.js';
+import { ErroRespostaVazia } from './erro.js';
 import { criarProtetor } from './protecao.js';
 import {
   aplicarTraducoes,
@@ -240,5 +241,48 @@ describe('lerRespostaJson com modelos gratuitos', () => {
     expect(
       lerRespostaJson('Aqui está a tradução:\n```json\n[{"i":2,"pt":"b"}]\n```\nPronto.'),
     ).toEqual([{ i: 2, pt: 'b' }]);
+  });
+});
+
+describe('traduzirLoteViaApi com resposta vazia ou cortada', () => {
+  const lote = { regras: 'r', glossario: [], itens: [{ i: 1, id: 'a'.repeat(16), en: 'x' }] };
+  const responder = (corpo: unknown) =>
+    (async () => new Response(JSON.stringify(corpo), { status: 200 })) as unknown as typeof fetch;
+  const pedir = (corpo: unknown) =>
+    traduzirLoteViaApi(lote, {
+      chave: 'k',
+      provedor: 'gemini',
+      modelo: 'm',
+      fetch: responder(corpo),
+      esperar: async () => undefined,
+    });
+
+  it('mostra o motivo que a API deu para não devolver texto', async () => {
+    const erro = await pedir({ candidates: [{ finishReason: 'SAFETY' }] }).catch((e: unknown) => e);
+    expect(erro).toBeInstanceOf(ErroRespostaVazia);
+    expect((erro as ErroRespostaVazia).message).toBe('a API respondeu sem texto (SAFETY)');
+    expect((erro as ErroRespostaVazia).motivo).toBe('SAFETY');
+    const bloqueio = await pedir({ promptFeedback: { blockReason: 'OTHER' } }).catch(
+      (e: unknown) => e,
+    );
+    expect((bloqueio as ErroRespostaVazia).message).toBe(
+      'a API respondeu sem texto (blockReason: OTHER)',
+    );
+    const mudo = await pedir({}).catch((e: unknown) => e);
+    expect((mudo as ErroRespostaVazia).message).toBe('a API respondeu sem texto');
+  });
+  it('resposta cortada por tamanho é recusada, mesmo com texto: o JSON viria pela metade', async () => {
+    const erro = await pedir({
+      candidates: [
+        { content: { parts: [{ text: '[{"i":1,"pt":"a' }] }, finishReason: 'MAX_TOKENS' },
+      ],
+    }).catch((e: unknown) => e);
+    expect(erro).toBeInstanceOf(ErroRespostaVazia);
+    expect((erro as Error).message).toMatch(/cortada pelo limite de tamanho \(MAX_TOKENS\)/);
+  });
+  it('fim normal (STOP) devolve o texto', async () => {
+    await expect(
+      pedir({ candidates: [{ content: { parts: [{ text: '[]' }] }, finishReason: 'STOP' }] }),
+    ).resolves.toBe('[]');
   });
 });

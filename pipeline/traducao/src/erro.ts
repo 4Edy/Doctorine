@@ -26,3 +26,18 @@ export class ErroChaveInvalida extends ErroTraducao {
 export class ErroModeloInvalido extends ErroTraducao {
   override name = 'ErroModeloInvalido';
 }
+
+/**
+ * A API respondeu 200, mas sem texto aproveitável (resposta cortada por tamanho, filtro de
+ * segurança...). É problema do lote, não da chave: quem chama divide o lote e tenta de novo.
+ */
+export class ErroRespostaVazia extends ErroTraducao {
+  override name = 'ErroRespostaVazia';
+  constructor(
+    mensagem: string,
+    /** `finishReason` / `blockReason` / `stop_reason` da API, quando veio. */
+    readonly motivo: string | undefined,
+  ) {
+    super(mensagem);
+  }
+}

@@ -245,6 +245,140 @@ describe('executarFila', () => {
     expect(r.chaves).toEqual(['k1', 'k2']);
   });
 
+  /** Lote de `n` itens ("i1".."in") que sabe se dividir e grava o que a "API" devolver. */
+  function loteDividivel(
+    ids: string[],
+    gravados: string[],
+    aoGravar?: (ids: string[]) => void,
+  ): LoteDaFila {
+    const l: Lote = {
+      regras: 'r',
+      glossario: [],
+      itens: ids.map((id, k) => ({ i: k + 1, id, en: `texto ${id}` })),
+    };
+    return {
+      lote: l,
+      aplicar: () => {
+        gravados.push(...ids);
+        aoGravar?.(ids);
+        return { gravados: ids.length, rejeitados: 0 };
+      },
+      ...(ids.length > 1
+        ? {
+            dividir: (): [LoteDaFila, LoteDaFila] => {
+              const m = Math.ceil(ids.length / 2);
+              return [
+                loteDividivel(ids.slice(0, m), gravados, aoGravar),
+                loteDividivel(ids.slice(m), gravados, aoGravar),
+              ];
+            },
+          }
+        : {}),
+    };
+  }
+  const vazia = (motivo = 'MAX_TOKENS') =>
+    new Response(JSON.stringify({ candidates: [{ finishReason: motivo }] }), { status: 200 });
+
+  it('resposta vazia: divide o lote ao meio, tenta as metades e não pune a chave', async () => {
+    const amb = ambiente();
+    const logs: string[] = [];
+    const gravados: string[] = [];
+    // lote de 4 -> vazio; metade 1 (2 itens) -> vazio; os quatro itens sozinhos -> ok; metade 2 -> ok
+    const r = roteiro([() => vazia(), () => vazia(), ok, ok, ok]);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: () =>
+          gravados.length === 4 ? [] : [loteDividivel(['a', 'b', 'c', 'd'], gravados)],
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        logs,
+      }),
+    );
+    expect(gravados).toEqual(['a', 'b', 'c', 'd']);
+    expect(resumo).toMatchObject({ gravados: 4, descartados: 0, divisoes: 2 });
+    expect(r.chaves).toHaveLength(5);
+    // a única chave seguiu livre o tempo todo: nenhuma espera por bloqueio
+    expect(amb.esperas).toEqual([]);
+    expect(logs.join('\n')).toMatch(
+      /lote 1\/1: chave 1 · m: a API respondeu sem texto \(MAX_TOKENS\)|cortada/,
+    );
+    expect(logs.join('\n')).toMatch(/dividindo em 2 \+ 2 itens/);
+    expect(logs.join('\n')).toMatch(/lote 1\/1a: .*dividindo em 1 \+ 1 itens/);
+  });
+
+  it('item que a API não traduz nem sozinho fica pendente, com o motivo, e não volta na passada seguinte', async () => {
+    const amb = ambiente();
+    const logs: string[] = [];
+    const gravados: string[] = [];
+    const vistos: string[][] = [];
+    // lote de 2: vazio; "a" sozinho -> SAFETY; "b" sozinho -> ok
+    const r = roteiro([() => vazia('SAFETY'), () => vazia('SAFETY'), ok]);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: (ignorar) => {
+          vistos.push([...ignorar]);
+          return ['a', 'b'].filter((x) => !gravados.includes(x) && !ignorar.has(x)).length === 0
+            ? []
+            : [
+                loteDividivel(
+                  ['a', 'b'].filter((x) => !gravados.includes(x) && !ignorar.has(x)),
+                  gravados,
+                ),
+              ];
+        },
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+        ateAcabar: true,
+        logs,
+      }),
+    );
+    expect(gravados).toEqual(['b']);
+    expect(resumo).toMatchObject({ gravados: 1, descartados: 1, divisoes: 1 });
+    expect(logs.join('\n')).toMatch(
+      /item a não traduzido \(chave 1 · m: a API respondeu sem texto \(SAFETY\)\); continua pendente: texto a/,
+    );
+    // a segunda passada já recebeu "a" como ignorado e terminou sem pedir nada
+    expect(vistos).toEqual([[], ['a']]);
+    expect(r.chaves).toHaveLength(3);
+  });
+
+  it('resposta que não é JSON também divide o lote em vez de descartá-lo inteiro', async () => {
+    const amb = ambiente();
+    const gravados: string[] = [];
+    let primeira = true;
+    const r = roteiro([ok, ok, ok]);
+    const lote2 = loteDividivel(['a', 'b'], gravados);
+    const resumo = await executarFila(
+      base({
+        credenciais: [cred(1)],
+        obterFila: () =>
+          gravados.length === 2
+            ? []
+            : [
+                {
+                  ...lote2,
+                  aplicar: () => {
+                    if (primeira) {
+                      primeira = false;
+                      throw new ErroTraducao('a resposta não é JSON válido');
+                    }
+                    return { gravados: 0, rejeitados: 0 };
+                  },
+                },
+              ],
+        fetch: r.f,
+        esperar: amb.esperar,
+        agora: amb.agora,
+      }),
+    );
+    expect(gravados).toEqual(['a', 'b']);
+    expect(resumo).toMatchObject({ gravados: 2, descartados: 0, divisoes: 1 });
+  });
+
   it('o modelo usado em cada lote chega a quem grava', async () => {
     const amb = ambiente();
     const r = roteiro([ok, ok, ok]);

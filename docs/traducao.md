@@ -145,6 +145,12 @@ pnpm pipeline:traducao rascunhar --provedor gemini --modelo "modelo-a,modelo-b" 
   a execução termina com erro. Falha de rede repetida bloqueia a chave por alguns minutos. Um lote
   cuja resposta não é JSON é descartado e volta na próxima execução; o que foi rejeitado volta em
   uma segunda passada e não insiste.
+- Resposta vazia, cortada por tamanho ou que não é JSON (a API devolve 200, mas sem texto
+  aproveitável: lote grande demais, filtro de segurança em texto clínico) é problema do lote, não da
+  chave: o log mostra o motivo que a API deu (`MAX_TOKENS`, `SAFETY`...), o lote é dividido ao meio e
+  cada metade é tentada de novo, até isolar o item que a API não traduz. Esse item continua
+  pendente (o log mostra o id e o início do texto), não é tentado de novo nesta execução e pode
+  ser traduzido pelo chat com `exportar --padroes`. Quem vê muitas divisões pode usar `--lote` menor.
 - Cada lote é gravado ao terminar: pode interromper (Ctrl+C) e retomar quando quiser; `status`
   mostra o avanço. Nenhuma chave aparece na tela, só "chave 2 · modelo".
 - O computador precisa ficar ligado e sem suspender enquanto roda (no Windows, ajuste o plano de

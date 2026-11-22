@@ -1,4 +1,10 @@
-import { ErroChaveInvalida, ErroLimite, ErroModeloInvalido, ErroTraducao } from './erro.js';
+import {
+  ErroChaveInvalida,
+  ErroLimite,
+  ErroModeloInvalido,
+  ErroRespostaVazia,
+  ErroTraducao,
+} from './erro.js';
 import type { Glossario } from './glossario.js';
 import { termosNoTexto } from './glossario.js';
 import type { Memoria } from './memoria.js';
@@ -297,7 +303,12 @@ interface Pedido {
   headers: Record<string, string>;
   corpo: unknown;
   extrair: (json: unknown) => string | undefined;
+  /** Por que a resposta terminou (`finishReason`, `stop_reason`...), para explicar uma resposta vazia ou cortada. */
+  motivo?: (json: unknown) => string | undefined;
 }
+
+/** Fim de resposta por falta de espaço: o JSON vem pela metade e não serve. */
+const CORTADA_POR_TAMANHO = /MAX_TOKENS|max_tokens|^length$/;
 
 function montarPedido(lote: Lote, o: OpcoesApi): Pedido {
   const provedor = o.provedor ?? 'anthropic';
@@ -316,6 +327,7 @@ function montarPedido(lote: Lote, o: OpcoesApi): Pedido {
         (j as { content?: Array<{ type: string; text?: string }> }).content?.find(
           (c) => c.type === 'text',
         )?.text,
+      motivo: (j) => (j as { stop_reason?: string }).stop_reason,
     };
   }
   if (o.modelo === undefined || o.modelo === '') {
@@ -339,6 +351,16 @@ function montarPedido(lote: Lote, o: OpcoesApi): Pedido {
         ).candidates?.[0]?.content?.parts
           ?.map((p) => p.text ?? '')
           .join(''),
+      motivo: (j) => {
+        const r = j as {
+          candidates?: Array<{ finishReason?: string }>;
+          promptFeedback?: { blockReason?: string };
+        };
+        const fim = r.candidates?.[0]?.finishReason;
+        if (fim !== undefined) return fim;
+        const bloqueio = r.promptFeedback?.blockReason;
+        return bloqueio === undefined ? undefined : `blockReason: ${bloqueio}`;
+      },
     };
   }
   const base = o.url ?? URL_PROVEDOR[provedor];
@@ -357,6 +379,8 @@ function montarPedido(lote: Lote, o: OpcoesApi): Pedido {
     extrair: (j) =>
       (j as { choices?: Array<{ message?: { content?: string | null } }> }).choices?.[0]?.message
         ?.content ?? undefined,
+    motivo: (j) =>
+      (j as { choices?: Array<{ finish_reason?: string }> }).choices?.[0]?.finish_reason,
   };
 }
 
@@ -391,9 +415,18 @@ export async function traduzirLoteViaApi(lote: Lote, o: OpcoesApi): Promise<stri
       continue;
     }
     if (resp.ok) {
-      const texto = pedido.extrair(await resp.json());
-      if (texto === undefined || texto.trim() === '')
-        throw new ErroTraducao('a API respondeu sem texto');
+      const j: unknown = await resp.json();
+      const texto = pedido.extrair(j);
+      const motivo = pedido.motivo?.(j);
+      const cortada = motivo !== undefined && CORTADA_POR_TAMANHO.test(motivo);
+      if (texto === undefined || texto.trim() === '' || cortada) {
+        throw new ErroRespostaVazia(
+          cortada
+            ? `resposta cortada pelo limite de tamanho (${motivo})`
+            : `a API respondeu sem texto${motivo === undefined ? '' : ` (${motivo})`}`,
+          motivo,
+        );
+      }
       return texto;
     }
     if (resp.status === 429 && o.falharNoLimite === true) {
