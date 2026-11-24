@@ -40,7 +40,8 @@ import {
   versaoDasUnidades,
   type UnidadeTexto,
 } from './textos.js';
-import { temErro, validarTraducao } from './validar.js';
+import { avisosEmMarkdown } from './avisos.js';
+import { temErro, validarTraducao, type Problema } from './validar.js';
 
 const AJUDA = `Uso: pnpm pipeline:traducao <comando> [opções]
 
@@ -64,6 +65,7 @@ Opções:
   --chaves <arquivo>      rascunhar: arquivo com uma chave por linha (padrão: data/traducao/chaves.txt, mais a variável de ambiente)
   --ate-acabar            rascunhar: não para no limite; espera a cota voltar, troca de chave e continua até o fim da fila
   --ate-nivel <nome>      rascunhar: só até esta gravidade (Major, Moderate ou Minor)
+  --avisos                validar: grava data/traducao/avisos.md com cada texto com aviso (original, tradução e motivo), agrupado por tipo
   --provedor <nome>       rascunhar: anthropic (padrão), gemini, groq, cerebras, openrouter, github, mistral, openai
   --chave-env <NOME>      rascunhar: variável de ambiente com a chave (padrão por provedor)
   --pausa <ms>            rascunhar: espera entre lotes (planos gratuitos limitam pedidos por minuto)
@@ -163,6 +165,7 @@ export async function executar(argv: readonly string[]): Promise<number> {
       chaves: { type: 'string' },
       'ate-acabar': { type: 'boolean' },
       'ate-nivel': { type: 'string' },
+      avisos: { type: 'boolean' },
       ajuda: { type: 'boolean', short: 'h' },
     },
   });
@@ -430,19 +433,38 @@ export async function executar(argv: readonly string[]): Promise<number> {
       const porId = new Map(unidades.map((u) => [u.id, u]));
       let erros = 0;
       let avisos = 0;
+      const porTipo = new Map<string, number>();
+      const itensComAviso: Array<{ id: string; en: string; pt: string; p: Problema[] }> = [];
       for (const e of ctx.memoria.todos()) {
         const u = porId.get(e.id);
         if (u === undefined) continue; // órfão: aparece no status
-        const p = validarTraducao(protetor.proteger(u.en).texto, e.pt, g);
+        const en = protetor.proteger(u.en).texto;
+        const p = validarTraducao(en, e.pt, g);
         if (temErro(p)) {
           erros++;
           console.log(`erro ${e.id}: ${p.map((x) => x.detalhe).join('; ')}`);
-        } else if (p.length > 0) avisos++;
+        } else if (p.length > 0) {
+          avisos++;
+          itensComAviso.push({ id: e.id, en, pt: e.pt, p });
+          for (const t of new Set(p.map((x) => x.tipo))) porTipo.set(t, (porTipo.get(t) ?? 0) + 1);
+        }
       }
       const sem = unidades.filter((u) => ctx.memoria.estado(u.id) === undefined).length;
       console.log(
         `textos: ${unidades.length}; sem tradução: ${sem}; com erro: ${erros}; com aviso: ${avisos}`,
       );
+      if (porTipo.size > 0) {
+        console.log(
+          `avisos por tipo: ${[...porTipo].map(([t, n]) => `${t} ${n}`).join('; ')}` +
+            (values.avisos ? '' : ' (use --avisos para listar em data/traducao/avisos.md)'),
+        );
+      }
+      if (values.avisos) {
+        const caminho = join(raiz, 'data', 'traducao', 'avisos.md');
+        mkdirSync(join(raiz, 'data', 'traducao'), { recursive: true });
+        writeFileSync(caminho, avisosEmMarkdown(itensComAviso));
+        console.log(`avisos gravados em ${caminho}`);
+      }
       return erros > 0 ? 1 : 0;
     }
     case 'comparar': {

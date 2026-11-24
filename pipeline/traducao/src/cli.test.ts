@@ -128,6 +128,31 @@ describe('CLI do P8', () => {
     expect(await rodar('validar')).toBe(1);
     expect(texto()).toMatch(/erro .*marcadores de fármaco diferem/);
   });
+  it('validar --avisos resume por tipo e grava avisos.md com os textos', async () => {
+    await rodar('exportar', '--limite', '50');
+    const dir = join(raiz, 'data', 'traducao', 'lotes');
+    const lote = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0] as string), 'utf8')) as {
+      itens: Array<{ id: string; en: string }>;
+    };
+    const alvo = lote.itens.find((i) => i.en.includes('[[F1]]')) as { id: string; en: string };
+    // artigo antes do marcador gera aviso de gênero, não erro
+    const resp = join(raiz, 'r.json');
+    writeFileSync(
+      resp,
+      JSON.stringify([{ id: alvo.id, pt: alvo.en.replace('[[F1]]', 'o [[F1]]') }]),
+    );
+    await rodar('importar', resp);
+    saida.length = 0;
+    expect(await rodar('validar')).toBe(0);
+    expect(texto()).toMatch(/com aviso: 1/);
+    expect(texto()).toMatch(/avisos por tipo: .*genero 1/);
+    expect(texto()).toMatch(/use --avisos/);
+    saida.length = 0;
+    expect(await rodar('validar', '--avisos')).toBe(0);
+    const md = readFileSync(join(raiz, 'data', 'traducao', 'avisos.md'), 'utf8');
+    expect(md).toContain(alvo.id);
+    expect(md).toMatch(/## Artigo antes de nome de fármaco/);
+  });
   it('importar resolve caminho relativo a partir da raiz e avisa quando o arquivo não existe', async () => {
     await expect(rodar('importar', 'nao-existe.json')).rejects.toThrow(
       /arquivo não encontrado: .*nao-existe\.json/,

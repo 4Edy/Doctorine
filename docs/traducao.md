@@ -68,6 +68,7 @@ pnpm pipeline:traducao exportar --lote 20    # grava data/traducao/lotes/lote-00
 pnpm pipeline:traducao importar resposta.json --modelo chat   # valida e grava
 pnpm pipeline:traducao rascunhar --limite 200                 # pela API (ANTHROPIC_API_KEY)
 pnpm pipeline:traducao validar               # confere a memória inteira (sai com 1 se houver erro)
+pnpm pipeline:traducao validar --avisos      # idem, e lista os textos com aviso em data/traducao/avisos.md
 pnpm pipeline:traducao mostrar <id>          # texto, histórico e nomes restaurados
 ```
 
