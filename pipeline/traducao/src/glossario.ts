@@ -108,6 +108,30 @@ export function pluralDoTermo(termo: string): string {
     .join(' ');
 }
 
+const palavrasDe = (s: string): string[] => s.toLowerCase().match(/[\p{L}\p{N}-]+/gu) ?? [];
+
+/** Singular aproximado de uma palavra em português, só para comparar formas ("hormonais" ≈ "hormonal"). */
+export function raizDaPalavra(w: string): string {
+  if (w.length <= 3) return w;
+  if (/ões$|ães$/u.test(w)) return w.slice(0, -3) + 'ão';
+  if (/[aeou]is$/u.test(w)) return w.slice(0, -2) + 'l';
+  if (/ns$/u.test(w)) return w.slice(0, -2) + 'm';
+  if (/[rz]es$/u.test(w)) return w.slice(0, -2);
+  if (/s$/u.test(w)) return w.slice(0, -1);
+  return w;
+}
+
+/** A forma aparece no texto, com cada palavra no singular ou no plural ("inibidores da bomba de prótons"). */
+function contemForma(texto: string, forma: string): boolean {
+  const alvo = palavrasDe(forma).map(raizDaPalavra);
+  if (alvo.length === 0) return false;
+  const t = palavrasDe(texto).map(raizDaPalavra);
+  for (let i = 0; i + alvo.length <= t.length; i++) {
+    if (alvo.every((w, k) => t[i + k] === w)) return true;
+  }
+  return false;
+}
+
 /** Termos presentes no inglês cuja tradução (nenhuma forma aceita) não aparece no português. */
 export function termosAusentes(en: string, pt: string, g: Glossario): EntradaGlossario[] {
   const baixo = pt.toLowerCase();
@@ -115,7 +139,9 @@ export function termosAusentes(en: string, pt: string, g: Glossario): EntradaGlo
     (t) =>
       ![t.pt, ...t.aceitas].some((f) => {
         const forma = f.toLowerCase();
-        return baixo.includes(forma) || baixo.includes(pluralDoTermo(forma));
+        return (
+          baixo.includes(forma) || baixo.includes(pluralDoTermo(forma)) || contemForma(pt, forma)
+        );
       }),
   );
 }

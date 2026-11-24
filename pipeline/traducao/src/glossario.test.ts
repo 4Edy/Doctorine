@@ -5,6 +5,7 @@ import {
   criarGlossario,
   lerGlossario,
   pluralDoTermo,
+  raizDaPalavra,
   termosAusentes,
   termosNoTexto,
 } from './glossario.js';
@@ -16,6 +17,39 @@ const g = criarGlossario({
     { en: 'NSAID', pt: 'anti-inflamatório não esteroidal', aceitas: ['AINE'], status: 'proposto' },
     { en: 'beta-blocker', variantesEn: ['beta blocker'], pt: 'betabloqueador', status: 'proposto' },
   ],
+});
+
+describe('formas flexionadas na tradução', () => {
+  const g3 = criarGlossario({
+    versao: 1,
+    termos: [
+      { en: 'hormonal contraceptive', pt: 'contraceptivo hormonal', status: 'proposto' },
+      { en: 'antiretroviral', pt: 'antirretroviral', status: 'proposto' },
+      { en: 'proton pump inhibitor', pt: 'inibidor da bomba de prótons', status: 'proposto' },
+      { en: 'loop diuretic', pt: 'diurético de alça', status: 'proposto' },
+    ],
+  });
+  const falta = (en: string, pt: string) => termosAusentes(en, pt, g3).map((t) => t.en);
+  it('aceita o plural de cada palavra do termo', () => {
+    expect(falta('hormonal contraceptives', 'eficácia de contraceptivos hormonais')).toEqual([]);
+    expect(falta('antiretroviral drugs', 'fármacos antirretrovirais')).toEqual([]);
+    expect(falta('proton pump inhibitors', 'os inibidores da bomba de prótons')).toEqual([]);
+    expect(falta('loop diuretics', 'diuréticos de alça')).toEqual([]);
+  });
+  it('continua apontando termo ausente ou escrito de outro jeito', () => {
+    expect(falta('antiretroviral drugs', 'fármacos antiretrovirais')).toEqual(['antiretroviral']);
+    expect(falta('hormonal contraceptive', 'pílula anticoncepcional')).toEqual([
+      'hormonal contraceptive',
+    ]);
+    expect(falta('loop diuretic', 'diurético tiazídico')).toEqual(['loop diuretic']);
+  });
+  it('raizDaPalavra aproxima o singular', () => {
+    expect(raizDaPalavra('hormonais')).toBe('hormonal');
+    expect(raizDaPalavra('inibidores')).toBe('inibidor');
+    expect(raizDaPalavra('prótons')).toBe('prótom');
+    expect(raizDaPalavra('medicações')).toBe('medicação');
+    expect(raizDaPalavra('de')).toBe('de');
+  });
 });
 
 describe('glossário', () => {
