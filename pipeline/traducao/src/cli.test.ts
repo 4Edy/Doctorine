@@ -153,6 +153,106 @@ describe('CLI do P8', () => {
     expect(md).toContain(alvo.id);
     expect(md).toMatch(/## Artigo antes de nome de fármaco/);
   });
+  it('revisão pelo app: exportar-revisao → decisões → importar-revisao grava revisado/corrigido com o revisor', async () => {
+    await rodar('exportar', '--limite', '50');
+    const dir = join(raiz, 'data', 'traducao', 'lotes');
+    const lote = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0] as string), 'utf8')) as {
+      itens: Array<{ id: string; en: string }>;
+    };
+    const comNomes = lote.itens.filter((i) => i.en.includes('[[F1]]'));
+    const resp = join(raiz, 'rascunho.json');
+    writeFileSync(
+      resp,
+      JSON.stringify(lote.itens.map((i) => ({ id: i.id, pt: i.en.replace(/^/, '') }))),
+    );
+    await rodar('importar', resp, '--modelo', 'chat');
+    saida.length = 0;
+    expect(await rodar('exportar-revisao', '--limite', '50')).toBe(0);
+    const pasta = join(raiz, 'data', 'traducao', 'revisao');
+    const arqPacote = join(pasta, readdirSync(pasta)[0] as string);
+    const pacote = JSON.parse(readFileSync(arqPacote, 'utf8')) as {
+      itens: Array<{
+        id: string;
+        seq: number;
+        nivel: string;
+        pt: string;
+        nomes: Record<string, string>;
+      }>;
+    };
+    expect(pacote.itens.length).toBe(lote.itens.length);
+    // Major primeiro, e sem marcadores: os nomes aparecem escritos
+    expect(pacote.itens[0]?.nivel).toBe('Major');
+    expect(JSON.stringify(pacote)).not.toContain('[[F');
+    const [a, b] = comNomes.map((x) => pacote.itens.find((i) => i.id === x.id)!);
+    expect(a && b).toBeTruthy();
+    const feitas = join(raiz, 'revisoes.json');
+    const semNomes = pacote.itens.filter(
+      (i) => i.id !== a!.id && i.id !== b!.id && Object.keys(i.nomes).length === 0,
+    );
+    const [ok, velho] = semNomes;
+    expect(ok && velho).toBeTruthy();
+    writeFileSync(
+      feitas,
+      JSON.stringify({
+        versao: 1,
+        revisor: 'Ana Souza',
+        feitoEm: '2026-11-24',
+        itens: [
+          { decisao: 'aprovar', id: ok!.id, seq: ok!.seq },
+          // corrigida com os nomes escritos: volta a marcador e fica "corrigido"
+          {
+            decisao: 'corrigir',
+            id: b!.id,
+            seq: b!.seq,
+            pt: `${b!.pt} Revisado pela farmacêutica.`,
+            nota: 'ajuste de redação',
+          },
+          // perdeu os nomes dos fármacos: rejeitada
+          { decisao: 'corrigir', id: a!.id, seq: a!.seq, pt: 'Texto sem nome nenhum.' },
+          // seq antigo: conflito
+          { decisao: 'aprovar', id: velho!.id, seq: velho!.seq + 5 },
+        ],
+      }),
+    );
+    saida.length = 0;
+    expect(await rodar('importar-revisao', feitas)).toBe(1);
+    expect(texto()).toMatch(
+      /revisor: Ana Souza; aprovados: 1; corrigidos: 1; pulados: 0; conflitos: 1; rejeitados: 1/,
+    );
+    const mem = new Memoria(join(raiz, 'data', 'traducao', 'memoria.jsonl'));
+    expect(mem.estado(ok!.id)).toMatchObject({
+      status: 'revisado',
+      origem: 'humano',
+      revisor: 'Ana Souza',
+    });
+    const eb = mem.estado(b!.id)!;
+    expect(eb).toMatchObject({
+      status: 'corrigido',
+      nota: 'ajuste de redação',
+      revisor: 'Ana Souza',
+    });
+    expect(eb.pt).toContain('[[F1]]');
+    expect(mem.historico(b!.id)).toHaveLength(2);
+    expect(mem.estado(a!.id)?.status).toBe('nao-revisado');
+    expect(mem.estado(velho!.id)?.status).toBe('nao-revisado');
+    // importar de novo o mesmo arquivo não duplica: o seq já avançou
+    saida.length = 0;
+    await rodar('importar-revisao', feitas);
+    expect(texto()).toMatch(/aprovados: 0; corrigidos: 0/);
+    // o que já foi revisado sai do próximo pacote
+    await rodar('exportar-revisao');
+    const pasta2 = readdirSync(pasta).sort();
+    const pacote2 = JSON.parse(readFileSync(join(pasta, pasta2[1] as string), 'utf8')) as {
+      itens: Array<{ id: string }>;
+    };
+    expect(pacote2.itens.some((i) => i.id === ok!.id || i.id === b!.id)).toBe(false);
+    expect(pacote2.itens.some((i) => i.id === a!.id)).toBe(true);
+  });
+  it('importar-revisao recusa arquivo fora do formato', async () => {
+    writeFileSync(join(raiz, 'ruim.json'), JSON.stringify({ versao: 1, revisor: 'A', itens: [] }));
+    await expect(rodar('importar-revisao', 'ruim.json')).rejects.toThrow(/ruim\.json/);
+    await expect(rodar('importar-revisao', 'nao-existe.json')).rejects.toThrow(/não encontrado/);
+  });
   it('importar resolve caminho relativo a partir da raiz e avisa quando o arquivo não existe', async () => {
     await expect(rodar('importar', 'nao-existe.json')).rejects.toThrow(
       /arquivo não encontrado: .*nao-existe\.json/,

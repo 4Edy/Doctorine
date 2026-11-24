@@ -185,6 +185,32 @@ correção clínica. Modelos gratuitos menores erram mais; teste com `--limite 4
 Tradução que falha na validação **não é gravada**; volta a ser pendente e aparece no resumo da
 execução. Avisos (glossário proposto, proporção de tamanho) são gravados.
 
+## Revisão pelo app (P9)
+
+A farmacêutica revisa **dentro do app**; o pipeline só entrega e recebe arquivos. A memória de
+tradução continua só no computador de quem roda o pipeline (está no `.gitignore`).
+
+```
+pnpm pipeline:traducao exportar-revisao [--ate-nivel Major] [--limite 200]
+pnpm pipeline:traducao importar-revisao caminho/revisoes.json
+```
+
+1. `exportar-revisao` grava `data/traducao/revisao/pacote-NNNN.json`: os textos traduzidos e ainda
+   `nao-revisado`, em ordem (gravidade; dentro dela, os com aviso da validação primeiro). Os nomes
+   de fármaco já vêm escritos, sem `[[F1]]`; o item traz o mapa `nomes` para a volta e `seq`, a
+   versão da tradução naquele momento.
+2. No app, para cada texto ela escolhe **aprovar** (vira `revisado`), **corrigir** (escreve o texto
+   novo; vira `corrigido`) ou **pular** (nada muda). O app devolve `revisoes.json`.
+3. `importar-revisao` confere o arquivo (formato em `@doctorine/revisao`), volta os nomes para
+   marcadores e roda a mesma validação do rascunho: correção que perdeu ou trocou um nome de
+   fármaco, ou o termo do glossário aprovado, é **rejeitada** e o texto continua não revisado.
+   Grava `revisor` e `nota` no evento da memória.
+4. Se a tradução mudou desde a exportação (`seq` diferente), a decisão vira **conflito** e não vale;
+   o texto volta no próximo pacote. Por isso importar o mesmo arquivo duas vezes não duplica nada.
+
+Fica para depois: revisar por padrão de frase (hoje é por texto), aprovar o glossário e a tela do
+app (entra com o P13).
+
 ## Limites
 
 - Nada disto foi executado contra os dados reais (o clone do repositório não tem `data/processed`):

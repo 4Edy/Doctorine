@@ -40,7 +40,9 @@ import {
   versaoDasUnidades,
   type UnidadeTexto,
 } from './textos.js';
+import { esquemaRevisoes } from '@doctorine/revisao';
 import { avisosEmMarkdown } from './avisos.js';
+import { aplicarRevisoes, montarPacote } from './revisao.js';
 import { temErro, validarTraducao, type Problema } from './validar.js';
 
 const AJUDA = `Uso: pnpm pipeline:traducao <comando> [opções]
@@ -53,6 +55,8 @@ Comandos:
   exportar                grava lotes em data/traducao/lotes/ (.json e .txt para colar no chat); com --padroes, um item por padrão
   importar <arquivo>      valida e grava traduções de um lote traduzido ([{id, pt}] ou {itens: [...]}); id de padrão vale para todos os textos dele
   rascunhar               traduz por uma API de modelo (Anthropic, Gemini, Groq...); retomável, mais grave primeiro; troca de chave e de modelo sozinho
+  exportar-revisao        grava data/traducao/revisao/pacote-NNNN.json com os textos a revisar (--limite n, padrão 200; --ate-nivel)
+  importar-revisao <arq>  aplica o arquivo de revisões que o app devolveu (aprovar, corrigir, pular) à memória
   validar                 confere toda a memória contra o glossário e os marcadores (sai com 1 se houver erro)
   comparar                grava data/traducao/comparacao.md com inglês e português lado a lado (--limite n, padrão 20)
   mostrar <id>            mostra um texto com nomes restaurados e o histórico
@@ -120,6 +124,15 @@ function lerChaves(raiz: string, nomeChave: string, arquivo: string | undefined)
     if (existsSync(padrao)) lista.push(...dasLinhas(readFileSync(padrao, 'utf8')));
   }
   return [...new Set(lista)];
+}
+
+/** Nomes em português do P7 (`data/traducao/nomes-pt.json`), se já existirem. */
+function lerNomesPt(raiz: string): Map<string, string> | undefined {
+  const caminho = join(raiz, 'data', 'traducao', 'nomes-pt.json');
+  if (!existsSync(caminho)) return undefined;
+  return new Map(
+    Object.entries(JSON.parse(readFileSync(caminho, 'utf8')) as Record<string, string>),
+  );
 }
 
 function gravarLote(pasta: string, lote: Lote): string {
@@ -199,6 +212,14 @@ export async function executar(argv: readonly string[]): Promise<number> {
   }
 
   const { unidades, protetor, entrada } = carregarUnidades(raiz, values);
+  const ctxRevisao = () => ({
+    memoria: ctx.memoria,
+    unidades,
+    protetor,
+    glossario: g,
+    nomesPt: lerNomesPt(raiz),
+    data: hoje(),
+  });
 
   switch (comando) {
     case 'extrair': {
@@ -428,6 +449,59 @@ export async function executar(argv: readonly string[]): Promise<number> {
       );
       if (resumo.interrompido !== undefined) console.log(`parou: ${resumo.interrompido}`);
       return resumo.motivo === 'chaves' ? 1 : 0;
+    }
+    case 'exportar-revisao': {
+      const ate =
+        values['ate-nivel'] === undefined
+          ? undefined
+          : NOMES_PRIORIDADE.findIndex(
+              (n) => n.toLowerCase() === values['ate-nivel']?.toLowerCase(),
+            );
+      if (ate === -1) {
+        throw new ErroTraducao(`--ate-nivel deve ser um de: ${NOMES_PRIORIDADE.join(', ')}`);
+      }
+      const pacote = montarPacote(ctxRevisao(), { ateNivel: ate, limite: limite ?? 200 });
+      if (pacote === null) {
+        console.log('nada a revisar: não há texto traduzido e ainda não revisado neste nível');
+        return 0;
+      }
+      const pasta = join(raiz, 'data', 'traducao', 'revisao');
+      mkdirSync(pasta, { recursive: true });
+      const n = readdirSync(pasta).filter((f) => /^pacote-\d+\.json$/.test(f)).length + 1;
+      const arquivo = join(pasta, `pacote-${String(n).padStart(4, '0')}.json`);
+      writeFileSync(arquivo, JSON.stringify(pacote, null, 2) + '\n');
+      console.log(`${pacote.itens.length} textos para revisar → ${arquivo}`);
+      return 0;
+    }
+    case 'importar-revisao': {
+      if (arg === undefined) throw new ErroTraducao('importar-revisao precisa do arquivo');
+      const caminho = resolve(raiz, arg);
+      if (!existsSync(caminho)) throw new ErroTraducao(`arquivo não encontrado: ${caminho}`);
+      let bruto: unknown;
+      try {
+        bruto = JSON.parse(readFileSync(caminho, 'utf8'));
+      } catch {
+        throw new ErroTraducao(`${caminho}: JSON inválido`);
+      }
+      const lido = esquemaRevisoes.safeParse(bruto);
+      if (!lido.success) {
+        const i = lido.error.issues[0];
+        throw new ErroTraducao(`${caminho}: ${i?.path.join('.')} ${i?.message}`);
+      }
+      const r = aplicarRevisoes(ctxRevisao(), lido.data);
+      ctx.memoria.gravar();
+      console.log(
+        `revisor: ${lido.data.revisor}; aprovados: ${r.aprovados}; corrigidos: ${r.corrigidos}; pulados: ${r.pulados}; conflitos: ${r.conflitos.length}; rejeitados: ${r.rejeitados.length}; desconhecidos: ${r.desconhecidos.length}`,
+      );
+      for (const x of r.rejeitados.slice(0, 10)) {
+        console.log(`  rejeitado ${x.id}: ${x.problemas.join('; ')}`);
+      }
+      if (r.conflitos.length > 0) {
+        console.log(
+          `  conflito (a tradução mudou desde a exportação; volta no próximo pacote): ${r.conflitos.slice(0, 5).join(', ')}`,
+        );
+      }
+      return r.rejeitados.length + r.conflitos.length + r.desconhecidos.length > 0 ? 1 : 0;
     }
     case 'validar': {
       const porId = new Map(unidades.map((u) => [u.id, u]));

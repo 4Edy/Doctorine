@@ -31,6 +31,15 @@ describe('memória de tradução', () => {
       seq: 3,
     });
   });
+  it('a revisão humana guarda quem revisou; evento antigo, sem revisor, continua lendo', () => {
+    const m = novo();
+    m.registrarRascunho(ID, 'um', meta);
+    m.aprovar(ID, { glossario: 'g1', data: '2026-11-24', revisor: 'Ana Souza' });
+    expect(m.estado(ID)?.revisor).toBe('Ana Souza');
+    expect(m.historico(ID)[0]?.revisor).toBeNull();
+    m.gravar();
+    expect(new Memoria(m.caminho).estado(ID)?.revisor).toBe('Ana Souza');
+  });
   it('rascunho nunca sobrescreve texto revisado ou corrigido', () => {
     const m = novo();
     m.registrarRascunho(ID, 'um', meta);

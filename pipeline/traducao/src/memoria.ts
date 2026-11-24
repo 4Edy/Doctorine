@@ -28,6 +28,8 @@ export const esquemaEvento = z.object({
   glossario: z.string(),
   data: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   nota: z.string().nullable().default(null),
+  /** Quem revisou (só em eventos humanos); eventos antigos não têm. */
+  revisor: z.string().nullable().default(null),
 });
 export type Evento = z.infer<typeof esquemaEvento>;
 
@@ -103,7 +105,10 @@ export class Memoria {
   }
 
   /** Revisão humana: a tradução está certa como está. */
-  aprovar(id: string, meta: { glossario: string; data: string; nota?: string }): Evento {
+  aprovar(
+    id: string,
+    meta: { glossario: string; data: string; nota?: string; revisor?: string },
+  ): Evento {
     const atual = this.exigir(id);
     return this.novo(
       id,
@@ -117,7 +122,7 @@ export class Memoria {
   corrigir(
     id: string,
     pt: string,
-    meta: { glossario: string; data: string; nota?: string },
+    meta: { glossario: string; data: string; nota?: string; revisor?: string },
   ): Evento {
     const atual = this.exigir(id);
     if (pt.trim() === atual.pt.trim()) return this.aprovar(id, meta);
@@ -135,7 +140,7 @@ export class Memoria {
     id: string,
     anterior: Evento | undefined,
     c: Pick<Evento, 'pt' | 'status' | 'origem' | 'modelo'>,
-    meta: { glossario: string; data: string; nota?: string },
+    meta: { glossario: string; data: string; nota?: string; revisor?: string },
   ): Evento {
     const e: Evento = {
       id,
@@ -144,6 +149,7 @@ export class Memoria {
       glossario: meta.glossario,
       data: meta.data,
       nota: meta.nota ?? null,
+      revisor: c.origem === 'humano' ? (meta.revisor ?? null) : null,
     };
     this.aplicar(e, `texto ${id}`);
     return e;

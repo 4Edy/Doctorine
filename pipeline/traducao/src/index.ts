@@ -8,3 +8,4 @@ export * from './rascunho.js';
 export * from './padroes.js';
 export * from './resumo.js';
 export * from './entrada.js';
+export * from './revisao.js';

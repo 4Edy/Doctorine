@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@doctorine/pipeline-base": "workspace:*",
+    "@doctorine/revisao": "workspace:*",
     "zod": "^4.1.5"
   },
   "devDependencies": {
